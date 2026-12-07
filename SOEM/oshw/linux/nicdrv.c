@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-07: match replies to their request and tag
+ * index reuse. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
+
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -71,6 +74,20 @@ const uint16 secMAC[3] = { 0x0404, 0x0404, 0x0404 };
 #define RX_PRIM priMAC[1]
 /** second MAC word is used for identification */
 #define RX_SEC secMAC[1]
+
+/** Generation of each buffer index, sent in the upper bits of the datagram index
+ * so that a late reply to an earlier use of the index does not match. Runs from
+ * 1 to 15, so an index byte equal to its buffer index marks an untagged frame.
+ */
+static uint8 ecx_txgen[EC_MAXBUF];
+/** the generation must fit in the index byte above the buffer index */
+typedef char ecx_maxbuf_fits_generation[(EC_MAXBUF <= 16) ? 1 : -1];
+
+/** most frames ecx_dropstaleframes() reads per stack and call, above what a
+ * socket receive buffer of several MB holds */
+#define EC_MAXDROPFRAMES (256 * EC_MAXBUF)
+
+static void ecx_dropstaleframes(ecx_portt *port);
 
 static void ecx_clear_rxbufstat(int *rxbufstat)
 {
@@ -220,6 +237,8 @@ int ecx_getindex(ecx_portt *port)
    int idx;
    int cnt;
 
+   /* late replies queued for an earlier use of an index must not meet its next use */
+   ecx_dropstaleframes(port);
    pthread_mutex_lock( &(port->getindex_mutex) );
 
    idx = port->lastidx + 1;
@@ -261,6 +280,30 @@ void ecx_setbufstat(ecx_portt *port, int idx, int bufstat)
       port->redport->rxbufstat[idx] = bufstat;
 }
 
+/** Tag a freshly set up frame with the next generation of its buffer index.
+ * ecx_setupdatagram() writes the bare buffer index, so a frame still carrying it
+ * is new. Retransmissions keep their tag, so a late reply to an earlier try still
+ * answers them.
+ * @param[in] frame       = EtherCAT frame, without the ethernet header
+ * @param[in] idx         = buffer index of the frame
+ */
+static void ecx_tagframe(uint8 *frame, int idx)
+{
+   ec_comt *datagram = (ec_comt *)frame;
+   uint8 old, gen;
+
+   if (datagram->index == idx)
+   {
+      /* advance 1..15 cyclically; ports in other threads may share the counter */
+      old = __atomic_load_n(&ecx_txgen[idx], __ATOMIC_RELAXED);
+      do
+      {
+         gen = (uint8)(old % 15 + 1);
+      } while (!__atomic_compare_exchange_n(&ecx_txgen[idx], &old, gen, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+      datagram->index = (uint8)(idx + EC_MAXBUF * gen);
+   }
+}
+
 /** Transmit buffer over socket (non blocking).
  * @param[in] port        = port context struct
  * @param[in] idx         = index in tx buffer array
@@ -281,6 +324,7 @@ int ecx_outframe(ecx_portt *port, int idx, int stacknumber)
       stack = &(port->redport->stack);
    }
    lp = (*stack->txbuflength)[idx];
+   ecx_tagframe(&(*stack->txbuf)[idx][ETH_HEADERSIZE], idx);
    (*stack->rxbufstat)[idx] = EC_BUF_TX;
    rval = send(*stack->sock, (*stack->txbuf)[idx], lp, 0);
    if (rval == -1)
@@ -313,8 +357,8 @@ int ecx_outframe_red(ecx_portt *port, int idx)
       ehp = (ec_etherheadert *)&(port->txbuf2);
       /* use dummy frame for secondary socket transmit (BRD) */
       datagramP = (ec_comt*)&(port->txbuf2[ETH_HEADERSIZE]);
-      /* write index to frame */
-      datagramP->index = idx;
+      /* write the tagged index of the primary frame */
+      datagramP->index = ((ec_comt *)&(port->txbuf[idx][ETH_HEADERSIZE]))->index;
       /* rewrite MAC source address 1 to secondary */
       ehp->sa1 = htons(secMAC[1]);
       /* transmit over secondary socket */
@@ -332,9 +376,10 @@ int ecx_outframe_red(ecx_portt *port, int idx)
 /** Non blocking read of socket. Put frame in temporary buffer.
  * @param[in] port        = port context struct
  * @param[in] stacknumber = 0=primary 1=secondary stack
+ * @param[in] flags       = recv() flags, MSG_DONTWAIT to skip the receive timeout
  * @return >0 if frame is available and read
  */
-static int ecx_recvpkt(ecx_portt *port, int stacknumber)
+static int ecx_recvpkt(ecx_portt *port, int stacknumber, int flags)
 {
    int lp, bytesrx;
    ec_stackT *stack;
@@ -348,10 +393,82 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
       stack = &(port->redport->stack);
    }
    lp = sizeof(port->tempinbuf);
-   bytesrx = recv(*stack->sock, (*stack->tempbuf), lp, 0);
+   bytesrx = recv(*stack->sock, (*stack->tempbuf), lp, flags);
    port->tempinbufs = bytesrx;
 
    return (bytesrx > 0);
+}
+
+/** Check whether slaves increment the position field (ADP) of a datagram.
+ * @param[in] command     = EtherCAT command, see ec_cmdtype
+ * @return 1 for auto increment and broadcast commands, 0 otherwise
+ */
+static int ecx_cmd_increments_adp(uint8 command)
+{
+   switch (command)
+   {
+      case EC_CMD_APRD:
+      case EC_CMD_APWR:
+      case EC_CMD_APRW:
+      case EC_CMD_ARMW:
+      case EC_CMD_BRD:
+      case EC_CMD_BWR:
+      case EC_CMD_BRW:
+         return 1;
+      default:
+         return 0;
+   }
+}
+
+/** Check that the frame in the temporary buffer answers the request in txbuf[idx].
+ * Slaves change only data, working counters, the interrupt field and the
+ * position of auto increment and broadcast datagrams, so a reply has the
+ * request's length and every other datagram header field of the request,
+ * including the generation in the index. A late reply to an earlier use of the
+ * index fails this check.
+ * @param[in] port        = port context struct
+ * @param[in] stack       = stack the frame was received on
+ * @param[in] idx         = buffer index of the request
+ * @return 1 if the frame matches the request, 0 otherwise
+ */
+static int ecx_frame_matches(ecx_portt *port, ec_stackT *stack, int idx)
+{
+   const uint8 *tx = &(*stack->txbuf)[idx][ETH_HEADERSIZE];
+   const uint8 *rx = &(*stack->tempbuf)[ETH_HEADERSIZE];
+   int txlen = (*stack->txbuflength)[idx] - ETH_HEADERSIZE;
+   int pos = 0;
+   const ec_comt *t, *r;
+   uint16 dlength;
+
+   /* redundant mode receives the secondary dummy frame as a reply */
+   if (port->redstate != ECT_RED_NONE)
+   {
+      return 1;
+   }
+   if ((port->tempinbufs < (*stack->txbuflength)[idx]) ||
+       (((const ec_comt *)tx)->elength != ((const ec_comt *)rx)->elength))
+   {
+      return 0;
+   }
+   do
+   {
+      if (pos + (int)EC_HEADERSIZE > txlen)
+      {
+         return 0;
+      }
+      /* the first header includes elength, later ones are overlaid like in ecx_adddatagram() */
+      t = (const ec_comt *)&tx[pos];
+      r = (const ec_comt *)&rx[pos];
+      if ((t->command != r->command) || (t->index != r->index) || (t->ADO != r->ADO) ||
+          (t->dlength != r->dlength) || ((t->ADP != r->ADP) && !ecx_cmd_increments_adp(t->command)))
+      {
+         return 0;
+      }
+      dlength = etohs(t->dlength);
+      pos += EC_HEADERSIZE - EC_ELENGTHSIZE + (dlength & 0x07ff) + EC_WKCSIZE;
+   } while (dlength & EC_DATAGRAMFOLLOWS);
+
+   return 1;
 }
 
 /** Non blocking receive frame function. Uses RX buffer and index to combine
@@ -364,13 +481,17 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
  * than requested index, store in buffer and exit. 3 frame read with matching
  * index, store in buffer, set completed flag in buffer status and exit.
  *
+ * A frame is only stored if it answers its index's request, so a late reply can
+ * not be taken for the answer to a newer request that reuses the index.
+ *
  * @param[in] port        = port context struct
- * @param[in] idx         = requested index of frame
+ * @param[in] idx         = requested index of frame, EC_MAXBUF to only store frames others wait for
  * @param[in] stacknumber = 0=primary 1=secondary stack
+ * @param[in] flags       = recv() flags
  * @return Workcounter if a frame is found with corresponding index, otherwise
  * EC_NOFRAME or EC_OTHERFRAME.
  */
-int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+static int ecx_inframe_flags(ecx_portt *port, int idx, int stacknumber, int flags)
 {
    uint16  l;
    int     rval;
@@ -403,7 +524,7 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
    {
       pthread_mutex_lock(&(port->rx_mutex));
       /* non blocking call to retrieve frame from socket */
-      if (ecx_recvpkt(port, stacknumber))
+      if (ecx_recvpkt(port, stacknumber, flags))
       {
          rval = EC_OTHERFRAME;
          ehp =(ec_etherheadert*)(stack->tempbuf);
@@ -412,23 +533,25 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
          {
             ecp =(ec_comt*)(&(*stack->tempbuf)[ETH_HEADERSIZE]);
             l = etohs(ecp->elength) & 0x0fff;
-            idxf = ecp->index;
-            /* found index equals requested index ? */
-            if (idxf == idx)
+            /* the bits above the buffer index carry the generation */
+            idxf = ecp->index % EC_MAXBUF;
+            /* store only frames someone waits for that answer their index's request */
+            if (((idxf == idx) || ((*stack->rxbufstat)[idxf] == EC_BUF_TX)) &&
+                ecx_frame_matches(port, stack, idxf))
             {
-               /* yes, put it in the buffer array (strip ethernet header) */
-               memcpy(rxbuf, &(*stack->tempbuf)[ETH_HEADERSIZE], (*stack->txbuflength)[idx] - ETH_HEADERSIZE);
-               /* return WKC */
-               rval = ((*rxbuf)[l] + ((uint16)((*rxbuf)[l + 1]) << 8));
-               /* mark as completed */
-               (*stack->rxbufstat)[idx] = EC_BUF_COMPLETE;
-               /* store MAC source word 1 for redundant routing info */
-               (*stack->rxsa)[idx] = ntohs(ehp->sa1);
-            }
-            else
-            {
-               /* check if index exist and someone is waiting for it */
-               if (idxf < EC_MAXBUF && (*stack->rxbufstat)[idxf] == EC_BUF_TX)
+               /* found index equals requested index ? */
+               if (idxf == idx)
+               {
+                  /* yes, put it in the buffer array (strip ethernet header) */
+                  memcpy(rxbuf, &(*stack->tempbuf)[ETH_HEADERSIZE], (*stack->txbuflength)[idx] - ETH_HEADERSIZE);
+                  /* return WKC */
+                  rval = ((*rxbuf)[l] + ((uint16)((*rxbuf)[l + 1]) << 8));
+                  /* mark as completed */
+                  (*stack->rxbufstat)[idx] = EC_BUF_COMPLETE;
+                  /* store MAC source word 1 for redundant routing info */
+                  (*stack->rxsa)[idx] = ntohs(ehp->sa1);
+               }
+               else
                {
                   rxbuf = &(*stack->rxbuf)[idxf];
                   /* put it in the buffer array (strip ethernet header) */
@@ -436,10 +559,6 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
                   /* mark as received */
                   (*stack->rxbufstat)[idxf] = EC_BUF_RCVD;
                   (*stack->rxsa)[idxf] = ntohs(ehp->sa1);
-               }
-               else
-               {
-                  /* strange things happened */
                }
             }
          }
@@ -450,6 +569,39 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
 
    /* WKC if matching frame found */
    return rval;
+}
+
+/** Non blocking receive frame function, see ecx_inframe_flags().
+ * @param[in] port        = port context struct
+ * @param[in] idx         = requested index of frame
+ * @param[in] stacknumber = 0=primary 1=secondary stack
+ * @return Workcounter if a frame is found with corresponding index, otherwise
+ * EC_NOFRAME or EC_OTHERFRAME.
+ */
+int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+{
+   return ecx_inframe_flags(port, idx, stacknumber, 0);
+}
+
+/** Read the frames already queued on the socket, without waiting. Frames an
+ * outstanding request waits for are stored, late replies are dropped. The
+ * generation tag alone repeats after 15 uses of a buffer, so a long enough
+ * backlog would otherwise line up with new requests again. Reads at most
+ * EC_MAXDROPFRAMES frames per stack, so foreign traffic can not hold up the
+ * caller.
+ * @param[in] port        = port context struct
+ */
+static void ecx_dropstaleframes(ecx_portt *port)
+{
+   int n, stacknumber;
+
+   for (stacknumber = 0; stacknumber <= (port->redstate != ECT_RED_NONE); stacknumber++)
+   {
+      for (n = 0; (n < EC_MAXDROPFRAMES) &&
+                  (ecx_inframe_flags(port, EC_MAXBUF, stacknumber, MSG_DONTWAIT) != EC_NOFRAME); n++)
+      {
+      }
+   }
 }
 
 /** Blocking redundant receive frame function. If redundant mode is not active then
