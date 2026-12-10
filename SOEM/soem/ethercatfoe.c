@@ -1,3 +1,7 @@
+/* Modified by Duatic AG, 2026-12-10: count an FoE mailbox write as delivered
+ * when the SyncManager is full after unacknowledged repeats. Licensed under the
+ * same terms as SOEM (GPL-2.0 with eCos exception). */
+
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -146,6 +150,18 @@ static int ecx_FOEsend(ecx_contextt *context, uint16 slave, ec_mbxbuft *mbx)
    {
       wkc = ecx_FPWR(context->port, context->slavelist[slave].configadr, context->slavelist[slave].mbx_wo, mbxl, mbx,
                      EC_TIMEOUTRET3);
+   }
+   if (wkc <= 0)
+   {
+      /* The write may have landed with only its reply lost. A repeat is then refused by the full mailbox (WKC 0),
+       * so ask the SyncManager: we waited for it to be empty above, so a full one holds our packet. */
+      uint8 sm0stat = 0;
+      if ((ecx_FPRD(context->port, context->slavelist[slave].configadr, ECT_REG_SM0STAT, sizeof(sm0stat), &sm0stat,
+                    EC_TIMEOUTRET) > 0) &&
+          ((sm0stat & 0x08) != 0))
+      {
+         wkc = 1;
+      }
    }
    return wkc;
 }

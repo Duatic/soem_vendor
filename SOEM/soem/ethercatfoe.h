@@ -1,3 +1,7 @@
+/* Modified by Duatic AG, 2026-12-10: FoE result type and _ex functions (see
+ * ethercatfoe.c). Licensed under the same terms as SOEM (GPL-2.0 with eCos
+ * exception). */
+
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
