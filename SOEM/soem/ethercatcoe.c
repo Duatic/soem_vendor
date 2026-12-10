@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: bound the OD list parsing and reject
+ * short OD list/description frames. Licensed under the same terms as SOEM
+ * (GPL-2.0 with eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: end segmented SDO transfers on errors
  * and bound the copies. Licensed under the same terms as SOEM (GPL-2.0 with
  * eCos exception). */
@@ -1046,6 +1049,7 @@ int ecx_readODlist(ecx_contextt *context, uint16 Slave, ec_ODlistt *pODlist)
    ec_mbxbuft MbxIn, MbxOut;
    int wkc;
    uint16 x, n, i, sp, offset;
+   int entries;
    boolean stop;
    uint8 cnt;
    boolean First;
@@ -1092,20 +1096,30 @@ int ecx_readODlist(ecx_contextt *context, uint16 Slave, ec_ODlistt *pODlist)
             if (((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
                 ((aSDOp->Opcode & 0x7f) == ECT_GET_ODLIST_RES))
             {
-               if (First)
+               /* reject a frame too short to hold the info header */
+               if ((int)etohs(aSDOp->MbxHeader.length) < (6 + (First ? 2 : 0)))
                {
-                  /* extract number of indexes from mailbox data size */
-                  n = (etohs(aSDOp->MbxHeader.length) - (6 + 2)) / 2;
+                  ecx_packeterror(context, Slave, 0, 0, 1); /* Unexpected frame returned */
+                  wkc = 0;
+                  break;
                }
-               else
+               /* extract number of indexes from mailbox data size */
+               entries = ((int)etohs(aSDOp->MbxHeader.length) - (First ? 8 : 6)) / 2;
+               /* the words start at byte 12 of the mailbox buffer (entries at
+                * wdata[offset]): never read past the slave's mailbox */
+               if (entries > (((int)context->slavelist[Slave].mbx_rl - 12 - (2 * (int)offset)) / 2))
                {
-                  /* extract number of indexes from mailbox data size */
-                  n = (etohs(aSDOp->MbxHeader.length) - 6) / 2;
+                  entries = ((int)context->slavelist[Slave].mbx_rl - 12 - (2 * (int)offset)) / 2;
                }
+               if (entries < 0)
+               {
+                  entries = 0;
+               }
+               n = (uint16)entries;
                /* check if indexes fit in buffer structure */
                if ((sp + n) > EC_MAXODLIST)
                {
-                  n = EC_MAXODLIST + 1 - sp;
+                  n = EC_MAXODLIST - sp;
                   ecx_SDOinfoerror(context, Slave, 0, 0, 0xf000000); /* Too many entries for master buffer */
                   stop = TRUE;
                }
@@ -1164,6 +1178,7 @@ int ecx_readODdescription(ecx_contextt *context, uint16 Item, ec_ODlistt *pODlis
    ec_SDOservicet *SDOp, *aSDOp;
    int wkc;
    uint16  n, Slave;
+   int len;
    ec_mbxbuft MbxIn, MbxOut;
    uint8 cnt;
 
@@ -1204,17 +1219,27 @@ int ecx_readODdescription(ecx_contextt *context, uint16 Item, ec_ODlistt *pODlis
          if (((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
              ((aSDOp->Opcode & 0x7f) == ECT_GET_OD_RES))
          {
-            n = (etohs(aSDOp->MbxHeader.length) - 12); /* length of string(name of object) */
-            if (n > EC_MAXNAME)
+            len = (int)etohs(aSDOp->MbxHeader.length) - 12; /* length of string(name of object) */
+            if (len < 0)
             {
-               n = EC_MAXNAME; /* max chars */
+               /* frame too short to hold the object description header */
+               ecx_packeterror(context, Slave, pODlist->Index[Item], 0, 1); /* Unexpected frame returned */
+               wkc = 0;
             }
-            pODlist->DataType[Item] = etohs(aSDOp->wdata[1]);
-            pODlist->ObjectCode[Item] = aSDOp->bdata[5];
-            pODlist->MaxSub[Item] = aSDOp->bdata[4];
+            else
+            {
+               if (len > EC_MAXNAME)
+               {
+                  len = EC_MAXNAME; /* max chars */
+               }
+               n = (uint16)len;
+               pODlist->DataType[Item] = etohs(aSDOp->wdata[1]);
+               pODlist->ObjectCode[Item] = aSDOp->bdata[5];
+               pODlist->MaxSub[Item] = aSDOp->bdata[4];
 
-            strncpy(pODlist->Name[Item] , (char *)&aSDOp->bdata[6], n);
-            pODlist->Name[Item][n] = 0x00; /* String terminator */
+               strncpy(pODlist->Name[Item] , (char *)&aSDOp->bdata[6], n);
+               pODlist->Name[Item][n] = 0x00; /* String terminator */
+            }
          }
          /* got unexpected response from slave */
          else
