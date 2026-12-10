@@ -6,14 +6,13 @@
   <description>Vendor package for SOEM (Simple Open EtherCAT Master)</description>
 
   <license>BSD-3-Clause</license>
-  <!-- SOEM, fetched at build time, see its LICENSE -->
+  <!-- SOEM, vendored in SOEM/, see its LICENSE -->
   <license>GPL-2.0-only WITH eCos-exception-2.0</license>
 
   <author email="lnachtigall@duatic.com">Lennart Nachtigall</author>
   <maintainer email="lnachtigall@duatic.com">Lennart Nachtigall</maintainer>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <build_depend>git</build_depend>
   <export>
     <build_type>ament_cmake</build_type>
     <duatic_archive_root>public</duatic_archive_root>
