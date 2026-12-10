@@ -20,6 +20,7 @@ The library is vendored: `SOEM/` is a copy of SOEM v1.4.0 (commit `abbf0d4`, see
 - **NIC setup (`oshw/linux/nicdrv.c`)**: `ecx_setupnic` copied the interface name with an unbounded `strcpy` (stack overflow for names of 16 characters or more) and ignored the results of `socket`, `SIOCGIFINDEX` and `SO_RCVTIMEO`/`SO_SNDTIMEO`, so a failed `SIOCGIFINDEX` bound a garbage interface index. It now rejects a too long name before anything is initialised, checks these results and closes the socket on failure.
 - **Adapter list (`oshw/linux/oshw.c`)**: `oshw_find_adapters` did not check `if_nameindex()` and `malloc` for NULL; it now returns NULL and frees what it built.
 - **EoE parameter response (`soem/ethercateoe.c`)**: the DNS name length was computed from an unsigned difference that wraps when the frame is shorter than the parameter offset, so `memcpy` could write far beyond `dns_name[32]`. The length is now computed as `int` and clamped.
+- **DC datagram (`soem/ethercatmain.c`)**: the flag that marks a frame as carrying the DC datagram was cleared when a frame arrived, so if the first frame sent was lost the next frame was parsed as the first one (IOmap overrun, WKC read at the wrong offset, garbage `DCtime`). It is now cleared after the first popped frame whether it arrived or not; `DCtime` keeps its previous value when that frame is lost.
 
 # Licensing
 

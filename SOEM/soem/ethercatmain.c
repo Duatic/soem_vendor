@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: tie the DC datagram to the first frame
+ * sent. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
+
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -1968,6 +1971,9 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
             valid_wkc = 1;
          }
       }
+      /* The DC datagram rides in the first frame sent. Whether that frame
+       * arrived or not, no later frame may be parsed as if it carried it. */
+      first = FALSE;
       /* release buffer */
       ecx_setbufstat(context->port, idx, EC_BUF_EMPTY);
       /* get next index */
