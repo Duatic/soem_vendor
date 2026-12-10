@@ -15,6 +15,8 @@
  * SOEM (GPL-2.0 with eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: tie the DC datagram to the first frame
  * sent. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: do not cache an EEPROM chunk whose read
+ * failed. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
 
 /* Modified by Duatic AG, 2026-12-10: do not report INIT and PRE_OP as BOOT in
  * ecx_readstate. Licensed under the same terms as SOEM (GPL-2.0 with eCos
@@ -46,6 +48,8 @@
 #include "oshw.h"
 #include "ethercat.h"
 
+
+static boolean ecx_readeepromFP_ok(ecx_contextt *context, uint16 configadr, uint16 eeproma, int timeout, uint64 *data);
 
 /** delay in us for eeprom ready loop */
 #define EC_LOCALDELAY  200
@@ -404,7 +408,10 @@ uint8 ecx_siigetbyte(ecx_contextt *context, uint16 slave, uint16 address)
          configadr = context->slavelist[slave].configadr;
          ecx_eeprom2master(context, slave); /* set eeprom control to master */
          eadr = address >> 1;
-         edat64 = ecx_readeepromFP (context, configadr, eadr, EC_TIMEOUTEEP);
+         if (!ecx_readeepromFP_ok(context, configadr, eadr, EC_TIMEOUTEEP, &edat64))
+         {
+            return retval;                    /* not read: leave it uncached, the next call tries again */
+         }
          n = (context->slavelist[slave].eep_8byte) ? 8 : 4;
          if (((int)(eadr << 1) + n) > (EC_MAXEEPBUF))
          {
@@ -1529,11 +1536,30 @@ uint16 ecx_eeprom_waitnotbusyFP(ecx_contextt *context, uint16 configadr,uint16 *
  */
 uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma, int timeout)
 {
+   uint64 edat64;
+
+   (void)ecx_readeepromFP_ok(context, configadr, eeproma, timeout, &edat64);
+   return edat64;
+}
+
+/** Read EEPROM from slave bypassing cache, FPWR method, and report whether the
+ * data is valid.
+ * @param[in]  context    = context struct
+ * @param[in]  configadr  = configured address of slave
+ * @param[in]  eeproma    = (WORD) Address in the EEPROM
+ * @param[in]  timeout    = Timeout in us.
+ * @param[out] data       = EEPROM data 64bit or 32bit, 0 if not valid
+ * @return TRUE if the data was read, FALSE if the EEPROM stayed busy, kept
+ *         answering NACK or an access was lost
+ */
+static boolean ecx_readeepromFP_ok(ecx_contextt *context, uint16 configadr, uint16 eeproma, int timeout, uint64 *data)
+{
    uint16 estat;
    uint32 edat32;
    uint64 edat64;
    ec_eepromt ed;
    int wkc, cnt, nackcnt = 0;
+   boolean ok = FALSE;
 
    edat64 = 0;
    edat32 = 0;
@@ -1582,6 +1608,7 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
                      {
                         edat64 = 0; /* lost data read is not valid data */
                      }
+                     ok = (wkc > 0);
                   }
                   else
                   {
@@ -1592,6 +1619,7 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
                      }
                      while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
                      edat64 = (wkc > 0) ? (uint64)edat32 : 0;
+                     ok = (wkc > 0);
                   }
                }
             }
@@ -1600,7 +1628,8 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
       while ((nackcnt > 0) && (nackcnt < 3));
    }
 
-   return edat64;
+   *data = edat64;
+   return ok;
 }
 
 /** Write EEPROM to slave bypassing cache. FPWR method.
