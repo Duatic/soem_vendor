@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Marc=20Bl=C3=B6chlinger?=
+ <91188043+mbloechli@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:14:26 +0000
+Subject: [PATCH] feat(nicdrv): serialise datagrams through per-port bus lock
+ hooks
+
+Threads that share a port put frames on the bus independently: a mailbox
+or diagnostics datagram from one thread can be in flight while another
+thread exchanges process data, and frames of a cycle get lost.
+
+Add ecx_setbuslock(), which registers a lock and an unlock function for a
+port. ecx_srconfirm() takes the lock around each attempt (send and wait)
+and takes it anew for a retry, so a whole mailbox transfer never blocks
+other users of the bus. ecx_getindex() drains late replies under it. Process
+data is the caller's to lock, from ecx_send_processdata() until
+ecx_receive_processdata() returns; ecx_send_processdata() calls
+ecx_getindex(), so the lock must be recursive.
+
+While a port has hooks, one attempt waits at most 500 us for its reply
+instead of EC_TIMEOUTRET, so one lost frame holds the bus about one jiffy
+instead of two to three ms. The overall timeout is unchanged and spent on
+retries.
+
+The hooks live in a table beside the ports, so ecx_portt keeps the layout
+of SOEM v1.4.0. Ports without hooks behave as before.
+---
+ oshw/linux/nicdrv.c | 136 +++++++++++++++++++++++++++++++++++++++++---
+ oshw/linux/nicdrv.h |   4 ++
+ 2 files changed, 131 insertions(+), 9 deletions(-)
+
+diff --git a/oshw/linux/nicdrv.c b/oshw/linux/nicdrv.c
+index 433e744..2247d82 100644
+--- a/oshw/linux/nicdrv.c
++++ b/oshw/linux/nicdrv.c
+@@ -1,5 +1,7 @@
+ /* Modified by Duatic AG, 2026-12-07: match replies to their request and tag
+  * index reuse. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
++/* Modified by Duatic AG, 2026-12-10: per-port bus lock hooks around each
++ * datagram. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
+ 
+ /*
+  * Licensed under the GNU General Public License version 2 with exceptions. See
+@@ -89,6 +91,28 @@ typedef char ecx_maxbuf_fits_generation[(EC_MAXBUF <= 16) ? 1 : -1];
+ 
+ static void ecx_dropstaleframes(ecx_portt *port);
+ 
++/** most ports with bus lock hooks at a time */
++#define EC_MAXBUSLOCKS 8
++/** longest wait for one reply in ecx_srconfirm() while the port has bus lock
++ * hooks, in us: a lost frame holds the bus for this long, rounded up to the
++ * next jiffy by the socket receive timeout */
++#define EC_TIMEOUTBUSLOCK 500
++
++/** bus lock hooks of one port, see ecx_setbuslock() */
++typedef struct
++{
++   /** port the hooks belong to, NULL for a free slot */
++   ecx_portt *port;
++   void (*lock)(void *arg);
++   void (*unlock)(void *arg);
++   void *arg;
++} ecx_buslockt;
++
++/** the hooks live outside ecx_portt, so that its layout stays that of SOEM v1.4.0 */
++static ecx_buslockt ecx_buslocks[EC_MAXBUSLOCKS];
++/** serialises ecx_setbuslock() calls */
++static pthread_mutex_t ecx_buslocks_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ static void ecx_clear_rxbufstat(int *rxbufstat)
+ {
+    int i;
+@@ -228,6 +252,95 @@ void ec_setupheader(void *p)
+    bp->etype = htons(ETH_P_ECAT);
+ }
+ 
++/** Register the functions that serialise access to the bus of a port.
++ * Every datagram sent by ecx_srconfirm() is sent and waited for between a
++ * lock and an unlock call, a retry takes the lock anew, and ecx_getindex()
++ * drains late replies under it. Process data is not covered: the caller holds
++ * the lock from ecx_send_processdata() until ecx_receive_processdata()
++ * returns, and since ecx_send_processdata() calls ecx_getindex(), the lock
++ * must be recursive. Register before and clear after the port carries
++ * traffic.
++ * @param[in] port        = port context struct
++ * @param[in] lock        = called with arg to take the bus, NULL clears the hooks
++ * @param[in] unlock      = called with arg to release the bus, NULL clears the hooks
++ * @param[in] arg         = passed to lock and unlock
++ * @return 1 on success, 0 if EC_MAXBUSLOCKS ports have hooks already
++ */
++int ecx_setbuslock(ecx_portt *port, void (*lock)(void *arg), void (*unlock)(void *arg), void *arg)
++{
++   int i;
++   int slot = -1;
++
++   pthread_mutex_lock(&ecx_buslocks_mutex);
++   for (i = 0; i < EC_MAXBUSLOCKS; i++)
++   {
++      if (ecx_buslocks[i].port == port)
++      {
++         slot = i;
++         break;
++      }
++      if ((ecx_buslocks[i].port == NULL) && (slot < 0))
++      {
++         slot = i;
++      }
++   }
++   if (slot >= 0)
++   {
++      /* readers match the port first, so it is published after the hooks */
++      __atomic_store_n(&ecx_buslocks[slot].port, NULL, __ATOMIC_RELEASE);
++      if ((lock != NULL) && (unlock != NULL))
++      {
++         ecx_buslocks[slot].lock = lock;
++         ecx_buslocks[slot].unlock = unlock;
++         ecx_buslocks[slot].arg = arg;
++         __atomic_store_n(&ecx_buslocks[slot].port, port, __ATOMIC_RELEASE);
++      }
++   }
++   pthread_mutex_unlock(&ecx_buslocks_mutex);
++
++   return (slot >= 0);
++}
++
++/** Find the bus lock hooks of a port.
++ * @param[in] port        = port context struct
++ * @return the hooks, or NULL if the port has none
++ */
++static const ecx_buslockt *ecx_findbuslock(ecx_portt *port)
++{
++   int i;
++
++   for (i = 0; i < EC_MAXBUSLOCKS; i++)
++   {
++      if (__atomic_load_n(&ecx_buslocks[i].port, __ATOMIC_ACQUIRE) == port)
++      {
++         return &ecx_buslocks[i];
++      }
++   }
++   return NULL;
++}
++
++/** Take the bus if the port has bus lock hooks.
++ * @param[in] buslock     = hooks from ecx_findbuslock(), or NULL
++ */
++static void ecx_buslock(const ecx_buslockt *buslock)
++{
++   if (buslock != NULL)
++   {
++      buslock->lock(buslock->arg);
++   }
++}
++
++/** Release the bus taken with ecx_buslock().
++ * @param[in] buslock     = hooks from ecx_findbuslock(), or NULL
++ */
++static void ecx_busunlock(const ecx_buslockt *buslock)
++{
++   if (buslock != NULL)
++   {
++      buslock->unlock(buslock->arg);
++   }
++}
++
+ /** Get new frame identifier index and allocate corresponding rx buffer.
+  * @param[in] port        = port context struct
+  * @return new index.
+@@ -236,9 +349,12 @@ int ecx_getindex(ecx_portt *port)
+ {
+    int idx;
+    int cnt;
++   const ecx_buslockt *buslock = ecx_findbuslock(port);
+ 
+    /* late replies queued for an earlier use of an index must not meet its next use */
++   ecx_buslock(buslock);
+    ecx_dropstaleframes(port);
++   ecx_busunlock(buslock);
+    pthread_mutex_lock( &(port->getindex_mutex) );
+ 
+    idx = port->lastidx + 1;
+@@ -725,24 +841,26 @@ int ecx_waitinframe(ecx_portt *port, int idx, int timeout)
+ int ecx_srconfirm(ecx_portt *port, int idx, int timeout)
+ {
+    int wkc = EC_NOFRAME;
++   int rxtimeout;
+    osal_timert timer1, timer2;
++   const ecx_buslockt *buslock = ecx_findbuslock(port);
+ 
++   /* normally use partial timeout for rx, shorter if another thread may wait for the bus */
++   rxtimeout = (buslock != NULL) ? EC_TIMEOUTBUSLOCK : EC_TIMEOUTRET;
++   if (timeout < rxtimeout)
++   {
++      rxtimeout = timeout;
++   }
+    osal_timer_start (&timer1, timeout);
+    do
+    {
++      ecx_buslock(buslock);
+       /* tx frame on primary and if in redundant mode a dummy on secondary */
+       ecx_outframe_red(port, idx);
+-      if (timeout < EC_TIMEOUTRET)
+-      {
+-         osal_timer_start (&timer2, timeout);
+-      }
+-      else
+-      {
+-         /* normally use partial timeout for rx */
+-         osal_timer_start (&timer2, EC_TIMEOUTRET);
+-      }
++      osal_timer_start (&timer2, rxtimeout);
+       /* get frame from primary or if in redundant mode possibly from secondary */
+       wkc = ecx_waitinframe_red(port, idx, &timer2);
++      ecx_busunlock(buslock);
+    /* wait for answer with WKC>=0 or otherwise retry until timeout */
+    } while ((wkc <= EC_NOFRAME) && !osal_timer_is_expired (&timer1));
+ 
+diff --git a/oshw/linux/nicdrv.h b/oshw/linux/nicdrv.h
+index a64af17..74021b8 100644
+--- a/oshw/linux/nicdrv.h
++++ b/oshw/linux/nicdrv.h
+@@ -1,3 +1,6 @@
++/* Modified by Duatic AG, 2026-12-10: per-port bus lock hooks around each
++ * datagram. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
++
+ /*
+  * Licensed under the GNU General Public License version 2 with exceptions. See
+  * LICENSE file in the project root for full license information
+@@ -112,6 +115,7 @@ int ecx_outframe(ecx_portt *port, int idx, int sock);
+ int ecx_outframe_red(ecx_portt *port, int idx);
+ int ecx_waitinframe(ecx_portt *port, int idx, int timeout);
+ int ecx_srconfirm(ecx_portt *port, int idx,int timeout);
++int ecx_setbuslock(ecx_portt *port, void (*lock)(void *arg), void (*unlock)(void *arg), void *arg);
+ 
+ #ifdef __cplusplus
+ }
+-- 
+2.53.0
+
