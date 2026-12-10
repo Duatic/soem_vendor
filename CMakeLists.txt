@@ -4,60 +4,8 @@ project(soem_vendor C)
 find_package(ament_cmake REQUIRED)
 
 
-# Fetch the specified version of SOEM
-include(FetchContent)
-# Debian package builds disconnect FetchContent; SOEM is fetched at its pinned commit regardless
-set(FETCHCONTENT_FULLY_DISCONNECTED OFF)
-set(SOEM_GIT_TAG abbf0d42e38d6cfbaa4c1e9e8e07ace651c386fd)  # v1.4.0
-FetchContent_Declare(
-    soem
-    GIT_REPOSITORY https://github.com/OpenEtherCATsociety/SOEM
-    GIT_TAG        ${SOEM_GIT_TAG}
-)
-
-FetchContent_GetProperties(soem)
-# Make sure that we only download it once
-if(NOT soem_POPULATED)
-    FetchContent_Populate(soem)
-endif()
-
-# Apply our patches to the pinned commit; reapply only when the commit or the patch set changed, so a reconfigure does not
-# touch the sources and rebuild everything that includes them. A source directory given with
-# FETCHCONTENT_SOURCE_DIR_SOEM belongs to the developer and is left alone.
-file(GLOB SOEM_PATCHES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch)
-if(FETCHCONTENT_SOURCE_DIR_SOEM)
-    message(WARNING "Using ${FETCHCONTENT_SOURCE_DIR_SOEM} as is, without applying ${SOEM_PATCHES}")
-else()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SOEM_PATCHES})
-    set(SOEM_PATCHES_CONTENT "${SOEM_GIT_TAG}")
-    foreach(PATCH ${SOEM_PATCHES})
-        file(READ ${PATCH} PATCH_CONTENT)
-        string(APPEND SOEM_PATCHES_CONTENT "${PATCH_CONTENT}")
-    endforeach()
-    string(SHA256 SOEM_PATCHES_HASH "${SOEM_PATCHES_CONTENT}")
-    # Kept inside the fetched tree, so a fresh clone starts without it
-    set(SOEM_PATCHES_STAMP ${soem_SOURCE_DIR}/.git/duatic-patches.sha256)
-    set(SOEM_PATCHES_APPLIED "")
-    if(EXISTS ${SOEM_PATCHES_STAMP})
-        file(READ ${SOEM_PATCHES_STAMP} SOEM_PATCHES_APPLIED)
-    endif()
-    if(NOT SOEM_PATCHES_APPLIED STREQUAL SOEM_PATCHES_HASH)
-        find_package(Git REQUIRED)
-        execute_process(COMMAND ${GIT_EXECUTABLE} reset --hard --quiet
-            WORKING_DIRECTORY ${soem_SOURCE_DIR} RESULT_VARIABLE SOEM_PATCH_RESULT)
-        if(NOT SOEM_PATCH_RESULT EQUAL 0)
-            message(FATAL_ERROR "Could not reset ${soem_SOURCE_DIR}")
-        endif()
-        foreach(PATCH ${SOEM_PATCHES})
-            execute_process(COMMAND ${GIT_EXECUTABLE} apply --whitespace=nowarn ${PATCH}
-                WORKING_DIRECTORY ${soem_SOURCE_DIR} RESULT_VARIABLE SOEM_PATCH_RESULT)
-            if(NOT SOEM_PATCH_RESULT EQUAL 0)
-                message(FATAL_ERROR "Could not apply ${PATCH}")
-            endif()
-        endforeach()
-        file(WRITE ${SOEM_PATCHES_STAMP} "${SOEM_PATCHES_HASH}")
-    endif()
-endif()
+# SOEM v1.4.0 with our changes, vendored in SOEM/ (see UPSTREAM.md)
+set(SOEM_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/SOEM)
 
 
 # Do the handling for different architectures
@@ -100,9 +48,9 @@ endif()
 
 # Obtain all relevant source files
 # Actually using GLOB here is ok as we do not actually work with the code
-file(GLOB SOEM_SOURCES ${soem_SOURCE_DIR}/soem/*.c)
-file(GLOB OSAL_SOURCES ${soem_SOURCE_DIR}/osal/${OS}/*.c)
-file(GLOB OSHW_SOURCES ${soem_SOURCE_DIR}/oshw/${OS}/*.c)
+file(GLOB SOEM_SOURCES ${SOEM_SOURCE_DIR}/soem/*.c)
+file(GLOB OSAL_SOURCES ${SOEM_SOURCE_DIR}/osal/${OS}/*.c)
+file(GLOB OSHW_SOURCES ${SOEM_SOURCE_DIR}/oshw/${OS}/*.c)
 
 
 add_library(soem_vendor SHARED
@@ -118,10 +66,10 @@ add_library(soem_vendor::soem_vendor ALIAS soem_vendor)
 set_target_properties(soem_vendor PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(soem_vendor PUBLIC
-  $<BUILD_INTERFACE:${soem_SOURCE_DIR}/soem>
-  $<BUILD_INTERFACE:${soem_SOURCE_DIR}/osal>
-  $<BUILD_INTERFACE:${soem_SOURCE_DIR}/osal/${OS}>
-  $<BUILD_INTERFACE:${soem_SOURCE_DIR}/oshw/${OS}>
+  $<BUILD_INTERFACE:${SOEM_SOURCE_DIR}/soem>
+  $<BUILD_INTERFACE:${SOEM_SOURCE_DIR}/osal>
+  $<BUILD_INTERFACE:${SOEM_SOURCE_DIR}/osal/${OS}>
+  $<BUILD_INTERFACE:${SOEM_SOURCE_DIR}/oshw/${OS}>
   # Only a single INSTALL_INTERFACE entry as all files are put into the same directory of the vendor package
   $<INSTALL_INTERFACE:include>
 )
@@ -151,9 +99,13 @@ install(
 )
 
 # Collect all the header files for installation
-file(GLOB SOEM_HEADERS ${soem_SOURCE_DIR}/soem/*.h)
-file(GLOB OSAL_HEADERS ${soem_SOURCE_DIR}/osal/osal.h ${soem_SOURCE_DIR}/osal/${OS}/*.h)
-file(GLOB OSHW_HEADERS ${soem_SOURCE_DIR}/oshw/${OS}/*.h)
+file(GLOB SOEM_HEADERS ${SOEM_SOURCE_DIR}/soem/*.h)
+file(GLOB OSAL_HEADERS ${SOEM_SOURCE_DIR}/osal/osal.h ${SOEM_SOURCE_DIR}/osal/${OS}/*.h)
+file(GLOB OSHW_HEADERS ${SOEM_SOURCE_DIR}/oshw/${OS}/*.h)
+
+# The headers are only read below (file(READ) at configure time): configure again when one of them changes, so that the
+# installed copies are updated
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SOEM_HEADERS} ${OSAL_HEADERS} ${OSHW_HEADERS})
 
 
 # This is kinda nasty and someone with better CMake/Regex skills could probably write this way better but
@@ -193,12 +145,12 @@ install(FILES ${FIXED_INCLUDES}
 )
 
 # Build the slave info tool which can be very useful for debugging
-add_executable(slave_info ${soem_SOURCE_DIR}/test/linux/slaveinfo/slaveinfo.c)
+add_executable(slave_info ${SOEM_SOURCE_DIR}/test/linux/slaveinfo/slaveinfo.c)
 target_include_directories(slave_info PUBLIC
-  $<BUILD_INTERFACE:${soem_SOURCE_DIR}/soem>
-  $<BUILD_INTERFACE:${soem_SOURCE_DIR}/osal>
-  $<BUILD_INTERFACE:${soem_SOURCE_DIR}/osal/${OS}>
-  $<BUILD_INTERFACE:${soem_SOURCE_DIR}/oshw/${OS}>
+  $<BUILD_INTERFACE:${SOEM_SOURCE_DIR}/soem>
+  $<BUILD_INTERFACE:${SOEM_SOURCE_DIR}/osal>
+  $<BUILD_INTERFACE:${SOEM_SOURCE_DIR}/osal/${OS}>
+  $<BUILD_INTERFACE:${SOEM_SOURCE_DIR}/oshw/${OS}>
   # Only a single INSTALL_INTERFACE entry as all files are put into the same directory of the vendor package
   $<INSTALL_INTERFACE:include>
 )
@@ -208,7 +160,7 @@ install(TARGETS slave_info
 
 # Binary packages carry the license texts, SOEM's included
 install(FILES LICENSE DESTINATION share/${PROJECT_NAME})
-install(FILES ${soem_SOURCE_DIR}/LICENSE DESTINATION share/${PROJECT_NAME} RENAME LICENSE.SOEM)
+install(FILES ${SOEM_SOURCE_DIR}/LICENSE DESTINATION share/${PROJECT_NAME} RENAME LICENSE.SOEM)
 ament_export_include_directories(include)
 
 
