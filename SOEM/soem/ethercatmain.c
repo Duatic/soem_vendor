@@ -176,7 +176,9 @@ void ec_free_adapters (ec_adaptert * adapter)
 }
 
 /* Protects the error list and the ecaterror flag; no function holding it
- * calls another function that takes it. */
+ * calls another function that takes it. pthread is used directly because this
+ * copy is built for Linux only (see CMakeLists.txt); the one mutex is shared by
+ * all contexts. */
 static pthread_mutex_t elist_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /** Pushes an error on the error list.
@@ -1033,7 +1035,9 @@ int ecx_mbxsend(ecx_contextt *context, uint16 slave,ec_mbxbuft *mbx, int timeout
       if (ecx_mbxempty(context, slave, timeout))
       {
          mbxwo = context->slavelist[slave].mbx_wo;
-         /* write slave in mailbox */
+         /* write slave in mailbox; an unacknowledged write is repeated unchanged, with the same mailbox counter.
+          * If the first write did land and the slave already emptied the mailbox, the repeat delivers it a
+          * second time; the slave drops it by its unchanged counter (ETG.1000.4 Cnt). */
          for (attempt = 0; (attempt < EC_DEFAULTRETRIES) && (wkc <= 0); attempt++)
          {
             wkc = ecx_FPWR(context->port, configadr, mbxwo, mbxl, mbx, EC_TIMEOUTRET3);
@@ -1041,7 +1045,8 @@ int ecx_mbxsend(ecx_contextt *context, uint16 slave,ec_mbxbuft *mbx, int timeout
          if (wkc <= 0)
          {
             /* The write may have landed with only its reply lost: a repeat is then refused by the full mailbox
-             * (WKC 0). We waited for the mailbox to be empty above, so a full one holds our data. */
+             * (WKC 0). We waited for the mailbox to be empty above, so a full one holds our data.
+             * ecx_FOEsend in ethercatfoe.c does the same check. */
             uint8 sm0stat = 0;
             if ((ecx_FPRD(context->port, configadr, ECT_REG_SM0STAT, sizeof(sm0stat), &sm0stat, EC_TIMEOUTRET) > 0) &&
                 ((sm0stat & 0x08) != 0))

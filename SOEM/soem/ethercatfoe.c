@@ -157,7 +157,8 @@ static int ecx_FOEsend(ecx_contextt *context, uint16 slave, ec_mbxbuft *mbx)
    if (wkc <= 0)
    {
       /* The write may have landed with only its reply lost. A repeat is then refused by the full mailbox (WKC 0),
-       * so ask the SyncManager: we waited for it to be empty above, so a full one holds our packet. */
+       * so ask the SyncManager: we waited for it to be empty above, so a full one holds our packet.
+       * ecx_mbxsend in ethercatmain.c does the same check. */
       uint8 sm0stat = 0;
       if ((ecx_FPRD(context->port, context->slavelist[slave].configadr, ECT_REG_SM0STAT, sizeof(sm0stat), &sm0stat,
                     EC_TIMEOUTRET) > 0) &&
@@ -362,7 +363,7 @@ int ecx_FOEread_ex(ecx_contextt *context, uint16 slave, char *filename, uint32 p
           * data packet); the drive then goes on */
          if (++busy > EC_FOE_MAXBUSY)
          {
-            wkc = 0; /* becomes the Timeout outcome in ecat_interface's make_foe_outcome */
+            wkc = 0; /* the caller sees a timeout */
          }
          else
          {

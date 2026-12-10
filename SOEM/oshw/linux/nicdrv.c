@@ -307,7 +307,10 @@ int ecx_getindex(ecx_portt *port)
    return idx;
 }
 
-/** Set rx buffer status.
+/** Set rx buffer status. Taking rx_mutex orders the change against a receive
+ * in ecx_inframe_flags, which stores frames for other indexes. ecx_getindex
+ * (under getindex_mutex) and ecx_outframe (no mutex) set states without it;
+ * these are single int stores and the index tag rejects stale replies.
  * @param[in] port        = port context struct
  * @param[in] idx      = index in buffer array
  * @param[in] bufstat  = status to set
