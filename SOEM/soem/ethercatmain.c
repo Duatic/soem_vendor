@@ -17,7 +17,6 @@
  * sent. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: do not cache an EEPROM chunk whose read
  * failed. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
-
 /* Modified by Duatic AG, 2026-12-10: do not report INIT and PRE_OP as BOOT in
  * ecx_readstate. Licensed under the same terms as SOEM (GPL-2.0 with eCos
  * exception). */

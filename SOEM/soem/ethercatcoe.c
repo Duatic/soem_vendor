@@ -262,7 +262,7 @@ int ecx_SDOread(ecx_contextt *context, uint16 slave, uint16 index, uint8 subinde
                                            {
                                     /* calculate mailbox transfer size */
                                     seglen = (int)etohs(aSDOp->MbxHeader.length) - 3;
-                                    if ((seglen > 0) && ((aSDOp->Command & 0x01) > 0) && (seglen == 7))
+                                    if (((aSDOp->Command & 0x01) > 0) && (seglen == 7))
                                     {
                                        /* last segment: subtract unused bytes from frame */
                                        seglen = seglen - ((aSDOp->Command & 0x0e) >> 1);
