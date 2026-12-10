@@ -1,4 +1,4 @@
-From d9926d5837987a7851b6bade73b329e3c1c92792 Mon Sep 17 00:00:00 2001
+From 1cf03dd05eb204262560fee6d64d4ae84ee5dce7 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Marc=20Bl=C3=B6chlinger?=
  <91188043+mbloechli@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 21:13:08 +0000
@@ -21,14 +21,21 @@ replies could still line up with new requests after a long stall. Before
 an index is handed out, read the frames already queued without waiting:
 frames an outstanding request waits for are stored, the rest dropped.
 ---
- oshw/linux/nicdrv.c | 203 ++++++++++++++++++++++++++++++++++++++------
- 1 file changed, 176 insertions(+), 27 deletions(-)
+ oshw/linux/nicdrv.c | 206 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 179 insertions(+), 27 deletions(-)
 
 diff --git a/oshw/linux/nicdrv.c b/oshw/linux/nicdrv.c
-index 6b72a02..e496cde 100644
+index 6b72a02..433e744 100644
 --- a/oshw/linux/nicdrv.c
 +++ b/oshw/linux/nicdrv.c
-@@ -72,6 +72,20 @@ const uint16 secMAC[3] = { 0x0404, 0x0404, 0x0404 };
+@@ -1,3 +1,6 @@
++/* Modified by Duatic AG, 2026-12-07: match replies to their request and tag
++ * index reuse. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
++
+ /*
+  * Licensed under the GNU General Public License version 2 with exceptions. See
+  * LICENSE file in the project root for full license information
+@@ -72,6 +75,20 @@ const uint16 secMAC[3] = { 0x0404, 0x0404, 0x0404 };
  /** second MAC word is used for identification */
  #define RX_SEC secMAC[1]
  
@@ -49,7 +56,7 @@ index 6b72a02..e496cde 100644
  static void ecx_clear_rxbufstat(int *rxbufstat)
  {
     int i;
-@@ -220,6 +234,8 @@ int ecx_getindex(ecx_portt *port)
+@@ -220,6 +237,8 @@ int ecx_getindex(ecx_portt *port)
     int idx;
     int cnt;
  
@@ -58,7 +65,7 @@ index 6b72a02..e496cde 100644
     pthread_mutex_lock( &(port->getindex_mutex) );
  
     idx = port->lastidx + 1;
-@@ -261,6 +277,30 @@ void ecx_setbufstat(ecx_portt *port, int idx, int bufstat)
+@@ -261,6 +280,30 @@ void ecx_setbufstat(ecx_portt *port, int idx, int bufstat)
        port->redport->rxbufstat[idx] = bufstat;
  }
  
@@ -89,7 +96,7 @@ index 6b72a02..e496cde 100644
  /** Transmit buffer over socket (non blocking).
   * @param[in] port        = port context struct
   * @param[in] idx         = index in tx buffer array
-@@ -281,6 +321,7 @@ int ecx_outframe(ecx_portt *port, int idx, int stacknumber)
+@@ -281,6 +324,7 @@ int ecx_outframe(ecx_portt *port, int idx, int stacknumber)
        stack = &(port->redport->stack);
     }
     lp = (*stack->txbuflength)[idx];
@@ -97,7 +104,7 @@ index 6b72a02..e496cde 100644
     (*stack->rxbufstat)[idx] = EC_BUF_TX;
     rval = send(*stack->sock, (*stack->txbuf)[idx], lp, 0);
     if (rval == -1)
-@@ -313,8 +354,8 @@ int ecx_outframe_red(ecx_portt *port, int idx)
+@@ -313,8 +357,8 @@ int ecx_outframe_red(ecx_portt *port, int idx)
        ehp = (ec_etherheadert *)&(port->txbuf2);
        /* use dummy frame for secondary socket transmit (BRD) */
        datagramP = (ec_comt*)&(port->txbuf2[ETH_HEADERSIZE]);
@@ -108,7 +115,7 @@ index 6b72a02..e496cde 100644
        /* rewrite MAC source address 1 to secondary */
        ehp->sa1 = htons(secMAC[1]);
        /* transmit over secondary socket */
-@@ -332,9 +373,10 @@ int ecx_outframe_red(ecx_portt *port, int idx)
+@@ -332,9 +376,10 @@ int ecx_outframe_red(ecx_portt *port, int idx)
  /** Non blocking read of socket. Put frame in temporary buffer.
   * @param[in] port        = port context struct
   * @param[in] stacknumber = 0=primary 1=secondary stack
@@ -120,7 +127,7 @@ index 6b72a02..e496cde 100644
  {
     int lp, bytesrx;
     ec_stackT *stack;
-@@ -348,12 +390,84 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
+@@ -348,12 +393,84 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
        stack = &(port->redport->stack);
     }
     lp = sizeof(port->tempinbuf);
@@ -206,7 +213,7 @@ index 6b72a02..e496cde 100644
  /** Non blocking receive frame function. Uses RX buffer and index to combine
   * read frame with transmitted frame. To compensate for received frames that
   * are out-of-order all frames are stored in their respective indexed buffer.
-@@ -364,13 +478,17 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
+@@ -364,13 +481,17 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
   * than requested index, store in buffer and exit. 3 frame read with matching
   * index, store in buffer, set completed flag in buffer status and exit.
   *
@@ -226,7 +233,7 @@ index 6b72a02..e496cde 100644
  {
     uint16  l;
     int     rval;
-@@ -403,7 +521,7 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+@@ -403,7 +524,7 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
     {
        pthread_mutex_lock(&(port->rx_mutex));
        /* non blocking call to retrieve frame from socket */
@@ -235,7 +242,7 @@ index 6b72a02..e496cde 100644
        {
           rval = EC_OTHERFRAME;
           ehp =(ec_etherheadert*)(stack->tempbuf);
-@@ -412,23 +530,25 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+@@ -412,23 +533,25 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
           {
              ecp =(ec_comt*)(&(*stack->tempbuf)[ETH_HEADERSIZE]);
              l = etohs(ecp->elength) & 0x0fff;
@@ -277,7 +284,7 @@ index 6b72a02..e496cde 100644
                 {
                    rxbuf = &(*stack->rxbuf)[idxf];
                    /* put it in the buffer array (strip ethernet header) */
-@@ -437,10 +557,6 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+@@ -437,10 +560,6 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
                    (*stack->rxbufstat)[idxf] = EC_BUF_RCVD;
                    (*stack->rxsa)[idxf] = ntohs(ehp->sa1);
                 }
@@ -288,7 +295,7 @@ index 6b72a02..e496cde 100644
              }
           }
        }
-@@ -452,6 +568,39 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+@@ -452,6 +571,39 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
     return rval;
  }
  
@@ -328,3 +335,6 @@ index 6b72a02..e496cde 100644
  /** Blocking redundant receive frame function. If redundant mode is not active then
   * it skips the secondary stack and redundancy functions. In redundant mode it waits
   * for both (primary and secondary) frames to come in. The result goes in an decision
+-- 
+2.53.0
+
