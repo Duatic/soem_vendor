@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: check DC register accesses; clear the
+ * reference clock delay. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -23,6 +26,35 @@
 /** 1st sync pulse delay in ns here 100ms */
 #define SyncDelay       ((int32)100000000)
 
+#define EC_DC_RETRIES 3
+
+/* FPRD with retries: a lost frame must not leave the result undefined */
+static int ecx_dcread(ecx_contextt *context, uint16 slave, uint16 ADO, uint16 length, void *data)
+{
+   int wkc, n = 0;
+
+   do
+   {
+      wkc = ecx_FPRD(context->port, context->slavelist[slave].configadr, ADO, length, data, EC_TIMEOUTRET);
+   }
+   while ((wkc <= 0) && (++n < EC_DC_RETRIES));
+   return wkc;
+}
+
+/* FPWR with retries (the registers written here are absolute values, so a
+ * repeated write is harmless) */
+static int ecx_dcwrite(ecx_contextt *context, uint16 slave, uint16 ADO, uint16 length, void *data)
+{
+   int wkc, n = 0;
+
+   do
+   {
+      wkc = ecx_FPWR(context->port, context->slavelist[slave].configadr, ADO, length, data, EC_TIMEOUTRET);
+   }
+   while ((wkc <= 0) && (++n < EC_DC_RETRIES));
+   return wkc;
+}
+
 /**
  * Set DC of slave to fire sync0 at CyclTime interval with CyclShift offset.
  *
@@ -31,27 +63,27 @@
  * @param [in] act              TRUE = active, FALSE = deactivated
  * @param [in] CyclTime         Cycltime in ns.
  * @param [in] CyclShift        CyclShift in ns.
+ * @return 1 if all register accesses succeeded, 0 if one failed (SYNC0 is then
+ *         deactivated again)
  */
-void ecx_dcsync0(ecx_contextt *context, uint16 slave, boolean act, uint32 CyclTime, int32 CyclShift)
+int ecx_dcsync0(ecx_contextt *context, uint16 slave, boolean act, uint32 CyclTime, int32 CyclShift)
 {
    uint8 h, RA;
-   uint16 slaveh;
    int64 t, t1;
    int32 tc;
 
-   slaveh = context->slavelist[slave].configadr;
    RA = 0;
 
    /* stop cyclic operation, ready for next trigger */
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCSYNCACT, sizeof(RA), &RA, EC_TIMEOUTRET);
+   if (ecx_dcwrite(context, slave, ECT_REG_DCSYNCACT, sizeof(RA), &RA) <= 0) goto fail;
    if (act)
    {
        RA = 1 + 2;    /* act cyclic operation and sync0, sync1 deactivated */
    }
    h = 0;
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCCUC, sizeof(h), &h, EC_TIMEOUTRET); /* write access to ethercat */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCCUC, sizeof(h), &h) <= 0) goto fail; /* write access to ethercat */
    t1 = 0;
-   (void)ecx_FPRD(context->port, slaveh, ECT_REG_DCSYSTIME, sizeof(t1), &t1, EC_TIMEOUTRET); /* read local time of slave */
+   if (ecx_dcread(context, slave, ECT_REG_DCSYSTIME, sizeof(t1), &t1) <= 0) goto fail; /* read local time of slave */
    t1 = etohll(t1);
 
    /* Calculate first trigger time, always a whole multiple of CyclTime rounded up
@@ -68,15 +100,23 @@ void ecx_dcsync0(ecx_contextt *context, uint16 slave, boolean act, uint32 CyclTi
       /* first trigger at T1 + CyclTime + SyncDelay + CyclShift in ns */
    }
    t = htoell(t);
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCSTART0, sizeof(t), &t, EC_TIMEOUTRET); /* SYNC0 start time */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCSTART0, sizeof(t), &t) <= 0) goto fail; /* SYNC0 start time */
    tc = htoel(CyclTime);
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCCYCLE0, sizeof(tc), &tc, EC_TIMEOUTRET); /* SYNC0 cycle time */
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCSYNCACT, sizeof(RA), &RA, EC_TIMEOUTRET); /* activate cyclic operation */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCCYCLE0, sizeof(tc), &tc) <= 0) goto fail; /* SYNC0 cycle time */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCSYNCACT, sizeof(RA), &RA) <= 0) goto fail; /* activate cyclic operation */
 
     // update ec_slave state
     context->slavelist[slave].DCactive = (uint8)act;
     context->slavelist[slave].DCshift = CyclShift;
     context->slavelist[slave].DCcycle = CyclTime;
+   return 1;
+
+fail:
+   RA = 0;
+   (void)ecx_dcwrite(context, slave, ECT_REG_DCSYNCACT, sizeof(RA), &RA);
+   context->slavelist[slave].DCactive = 0;
+   ecx_packeterror(context, slave, ECT_REG_DCSYNCACT, 0, 1);
+   return 0;
 }
 
 /**
@@ -90,31 +130,37 @@ void ecx_dcsync0(ecx_contextt *context, uint16 slave, boolean act, uint32 CyclTi
                                 the SYNC0 fire. If CylcTime1 = 0 then SYNC1 fires a the same time
                                 as SYNC0.
  * @param [in] CyclShift        CyclShift in ns.
+ * @return 1 if all register accesses succeeded, 0 if one failed (SYNC0 is then
+ *         deactivated again)
  */
-void ecx_dcsync01(ecx_contextt *context, uint16 slave, boolean act, uint32 CyclTime0, uint32 CyclTime1, int32 CyclShift)
+int ecx_dcsync01(ecx_contextt *context, uint16 slave, boolean act, uint32 CyclTime0, uint32 CyclTime1, int32 CyclShift)
 {
    uint8 h, RA;
-   uint16 slaveh;
    int64 t, t1;
    int32 tc;
    uint32 TrueCyclTime;
 
+   if (CyclTime0 == 0)
+   {
+      ecx_packeterror(context, slave, ECT_REG_DCCYCLE0, 0, 1);
+      return 0;
+   }
+
    /* Sync1 can be used as a multiple of Sync0, use true cycle time */
    TrueCyclTime = ((CyclTime1 / CyclTime0) + 1) * CyclTime0;
 
-   slaveh = context->slavelist[slave].configadr;
    RA = 0;
 
    /* stop cyclic operation, ready for next trigger */
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCSYNCACT, sizeof(RA), &RA, EC_TIMEOUTRET);
+   if (ecx_dcwrite(context, slave, ECT_REG_DCSYNCACT, sizeof(RA), &RA) <= 0) goto fail;
    if (act)
    {
       RA = 1 + 2 + 4;    /* act cyclic operation and sync0 + sync1 */
    }
    h = 0;
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCCUC, sizeof(h), &h, EC_TIMEOUTRET); /* write access to ethercat */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCCUC, sizeof(h), &h) <= 0) goto fail; /* write access to ethercat */
    t1 = 0;
-   (void)ecx_FPRD(context->port, slaveh, ECT_REG_DCSYSTIME, sizeof(t1), &t1, EC_TIMEOUTRET); /* read local time of slave */
+   if (ecx_dcread(context, slave, ECT_REG_DCSYSTIME, sizeof(t1), &t1) <= 0) goto fail; /* read local time of slave */
    t1 = etohll(t1);
 
    /* Calculate first trigger time, always a whole multiple of TrueCyclTime rounded up
@@ -131,17 +177,25 @@ void ecx_dcsync01(ecx_contextt *context, uint16 slave, boolean act, uint32 CyclT
       /* first trigger at T1 + CyclTime + SyncDelay + CyclShift in ns */
    }
    t = htoell(t);
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCSTART0, sizeof(t), &t, EC_TIMEOUTRET); /* SYNC0 start time */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCSTART0, sizeof(t), &t) <= 0) goto fail; /* SYNC0 start time */
    tc = htoel(CyclTime0);
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCCYCLE0, sizeof(tc), &tc, EC_TIMEOUTRET); /* SYNC0 cycle time */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCCYCLE0, sizeof(tc), &tc) <= 0) goto fail; /* SYNC0 cycle time */
    tc = htoel(CyclTime1);
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCCYCLE1, sizeof(tc), &tc, EC_TIMEOUTRET); /* SYNC1 cycle time */
-   (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCSYNCACT, sizeof(RA), &RA, EC_TIMEOUTRET); /* activate cyclic operation */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCCYCLE1, sizeof(tc), &tc) <= 0) goto fail; /* SYNC1 cycle time */
+   if (ecx_dcwrite(context, slave, ECT_REG_DCSYNCACT, sizeof(RA), &RA) <= 0) goto fail; /* activate cyclic operation */
 
     // update ec_slave state
     context->slavelist[slave].DCactive = (uint8)act;
     context->slavelist[slave].DCshift = CyclShift;
     context->slavelist[slave].DCcycle = CyclTime0;
+   return 1;
+
+fail:
+   RA = 0;
+   (void)ecx_dcwrite(context, slave, ECT_REG_DCSYNCACT, sizeof(RA), &RA);
+   context->slavelist[slave].DCactive = 0;
+   ecx_packeterror(context, slave, ECT_REG_DCSYNCACT, 0, 1);
+   return 0;
 }
 
 /* latched port time of slave */
@@ -251,7 +305,7 @@ static uint8 ecx_parentport(ecx_contextt *context, uint16 parent)
  */
 boolean ecx_configdc(ecx_contextt *context)
 {
-   uint16 i, slaveh, parent, child;
+   uint16 i, parent, child;
    uint16 parenthold = 0;
    uint16 prevDCslave = 0;
    int32 ht, dt1, dt2, dt3;
@@ -262,12 +316,25 @@ boolean ecx_configdc(ecx_contextt *context)
    int32 tlist[4];
    ec_timet mastertime;
    uint64 mastertime64;
+   int wkc, n;
 
    context->slavelist[0].hasdc = FALSE;
    context->grouplist[0].hasdc = FALSE;
    ht = 0;
+   hrt = 0;
 
-   ecx_BWR(context->port, 0, ECT_REG_DCTIME0, sizeof(ht), &ht, EC_TIMEOUTRET);  /* latch DCrecvTimeA of all slaves */
+   /* latch DCrecvTimeA of all slaves (retried, the latch is idempotent) */
+   n = 0;
+   do
+   {
+      wkc = ecx_BWR(context->port, 0, ECT_REG_DCTIME0, sizeof(ht), &ht, EC_TIMEOUTRET);
+   }
+   while ((wkc <= 0) && (++n < EC_DC_RETRIES));
+   if (wkc <= 0)
+   {
+      ecx_packeterror(context, 0, ECT_REG_DCTIME0, 0, 1);
+      return FALSE;
+   }
    mastertime = osal_current_time();
    mastertime.sec -= 946684800UL;  /* EtherCAT uses 2000-01-01 as epoch start instead of 1970-01-01 */
    mastertime64 = (((uint64)mastertime.sec * 1000000) + (uint64)mastertime.usec) * 1000;
@@ -292,20 +359,48 @@ boolean ecx_configdc(ecx_contextt *context)
          /* this branch has DC slave so remove parenthold */
          parenthold = 0;
          prevDCslave = i;
-         slaveh = context->slavelist[i].configadr;
-         (void)ecx_FPRD(context->port, slaveh, ECT_REG_DCTIME0, sizeof(ht), &ht, EC_TIMEOUTRET);
+         ht = 0;
+         if (ecx_dcread(context, i, ECT_REG_DCTIME0, sizeof(ht), &ht) <= 0)
+         {
+            ecx_packeterror(context, i, ECT_REG_DCTIME0, 0, 1);
+            return FALSE;
+         }
          context->slavelist[i].DCrtA = etohl(ht);
          /* 64bit latched DCrecvTimeA of each specific slave */
-         (void)ecx_FPRD(context->port, slaveh, ECT_REG_DCSOF, sizeof(hrt), &hrt, EC_TIMEOUTRET);
+         hrt = 0;
+         if (ecx_dcread(context, i, ECT_REG_DCSOF, sizeof(hrt), &hrt) <= 0)
+         {
+            ecx_packeterror(context, i, ECT_REG_DCSOF, 0, 1);
+            return FALSE;
+         }
          /* use it as offset in order to set local time around 0 + mastertime */
          hrt = htoell(-etohll(hrt) + mastertime64);
          /* save it in the offset register */
-         (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCSYSOFFSET, sizeof(hrt), &hrt, EC_TIMEOUTRET);
-         (void)ecx_FPRD(context->port, slaveh, ECT_REG_DCTIME1, sizeof(ht), &ht, EC_TIMEOUTRET);
+         if (ecx_dcwrite(context, i, ECT_REG_DCSYSOFFSET, sizeof(hrt), &hrt) <= 0)
+         {
+            ecx_packeterror(context, i, ECT_REG_DCSYSOFFSET, 0, 1);
+            return FALSE;
+         }
+         ht = 0;
+         if (ecx_dcread(context, i, ECT_REG_DCTIME1, sizeof(ht), &ht) <= 0)
+         {
+            ecx_packeterror(context, i, ECT_REG_DCTIME1, 0, 1);
+            return FALSE;
+         }
          context->slavelist[i].DCrtB = etohl(ht);
-         (void)ecx_FPRD(context->port, slaveh, ECT_REG_DCTIME2, sizeof(ht), &ht, EC_TIMEOUTRET);
+         ht = 0;
+         if (ecx_dcread(context, i, ECT_REG_DCTIME2, sizeof(ht), &ht) <= 0)
+         {
+            ecx_packeterror(context, i, ECT_REG_DCTIME2, 0, 1);
+            return FALSE;
+         }
          context->slavelist[i].DCrtC = etohl(ht);
-         (void)ecx_FPRD(context->port, slaveh, ECT_REG_DCTIME3, sizeof(ht), &ht, EC_TIMEOUTRET);
+         ht = 0;
+         if (ecx_dcread(context, i, ECT_REG_DCTIME3, sizeof(ht), &ht) <= 0)
+         {
+            ecx_packeterror(context, i, ECT_REG_DCTIME3, 0, 1);
+            return FALSE;
+         }
          context->slavelist[i].DCrtD = etohl(ht);
 
          /* make list of active ports and their time stamps */
@@ -405,7 +500,22 @@ boolean ecx_configdc(ecx_contextt *context)
                context->slavelist[parent].pdelay;
             ht = htoel(context->slavelist[i].pdelay);
             /* write propagation delay*/
-            (void)ecx_FPWR(context->port, slaveh, ECT_REG_DCSYSDELAY, sizeof(ht), &ht, EC_TIMEOUTRET);
+            if (ecx_dcwrite(context, i, ECT_REG_DCSYSDELAY, sizeof(ht), &ht) <= 0)
+            {
+               ecx_packeterror(context, i, ECT_REG_DCSYSDELAY, 0, 1);
+               return FALSE;
+            }
+         }
+         else
+         {
+            /* reference clock: clear a stale propagation delay */
+            context->slavelist[i].pdelay = 0;
+            ht = 0;
+            if (ecx_dcwrite(context, i, ECT_REG_DCSYSDELAY, sizeof(ht), &ht) <= 0)
+            {
+               ecx_packeterror(context, i, ECT_REG_DCSYSDELAY, 0, 1);
+               return FALSE;
+            }
          }
       }
       else
@@ -431,14 +541,14 @@ boolean ecx_configdc(ecx_contextt *context)
 }
 
 #ifdef EC_VER1
-void ec_dcsync0(uint16 slave, boolean act, uint32 CyclTime, int32 CyclShift)
+int ec_dcsync0(uint16 slave, boolean act, uint32 CyclTime, int32 CyclShift)
 {
-   ecx_dcsync0(&ecx_context, slave, act, CyclTime, CyclShift);
+   return ecx_dcsync0(&ecx_context, slave, act, CyclTime, CyclShift);
 }
 
-void ec_dcsync01(uint16 slave, boolean act, uint32 CyclTime0, uint32 CyclTime1, int32 CyclShift)
+int ec_dcsync01(uint16 slave, boolean act, uint32 CyclTime0, uint32 CyclTime1, int32 CyclShift)
 {
-   ecx_dcsync01(&ecx_context, slave, act, CyclTime0, CyclTime1, CyclShift);
+   return ecx_dcsync01(&ecx_context, slave, act, CyclTime0, CyclTime1, CyclShift);
 }
 
 boolean ec_configdc(void)
