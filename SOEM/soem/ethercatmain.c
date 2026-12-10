@@ -10,6 +10,9 @@
 /* Modified by Duatic AG, 2026-12-10: tie the DC datagram to the first frame
  * sent. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
 
+/* Modified by Duatic AG, 2026-12-10: do not report INIT and PRE_OP as BOOT in
+ * ecx_readstate. Licensed under the same terms as SOEM (GPL-2.0 with eCos
+ * exception). */
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -776,7 +779,8 @@ int ecx_readstate(ecx_contextt *context)
    {
       case EC_STATE_INIT:
       case EC_STATE_PRE_OP:
-      case EC_STATE_BOOT:
+      /* no case EC_STATE_BOOT: INIT | PRE_OP is also 0x03; BOOT takes the
+       * per-slave path below */
       case EC_STATE_SAFE_OP:
       case EC_STATE_OPERATIONAL:
          allslavessamestate = TRUE;
