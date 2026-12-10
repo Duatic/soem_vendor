@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: do not toggle the repeat request after a
+ * consumed mailbox; check the mailbox counter after a repeat. Licensed under the same terms as
+ * SOEM (GPL-2.0 with eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: tie the DC datagram to the first frame
  * sent. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
 
@@ -1011,6 +1014,9 @@ int ecx_mbxreceive(ecx_contextt *context, uint16 slave, ec_mbxbuft *mbx, int tim
    ec_mbxheadert *mbxh;
    ec_emcyt *EMp;
    ec_mbxerrort *MBXEp;
+   boolean consumed;
+   boolean after_repeat = FALSE;
+   uint8 cnt;
 
    configadr = context->slavelist[slave].configadr;
    mbxl = context->slavelist[slave].mbx_rl;
@@ -1019,91 +1025,104 @@ int ecx_mbxreceive(ecx_contextt *context, uint16 slave, ec_mbxbuft *mbx, int tim
       osal_timert timer;
 
       osal_timer_start(&timer, timeout);
-      wkc = 0;
-      do /* wait for read mailbox available */
+      do /* once per mailbox: again after one that was handled here */
       {
-         SMstat = 0;
-         wkc = ecx_FPRD(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
-         SMstat = etohs(SMstat);
-         if (((SMstat & 0x08) == 0) && (timeout > EC_LOCALDELAY))
+         consumed = FALSE;
+         wkc = 0;
+         do /* wait for read mailbox available */
          {
-            osal_usleep(EC_LOCALDELAY);
+            SMstat = 0;
+            wkc = ecx_FPRD(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
+            SMstat = etohs(SMstat);
+            if (((SMstat & 0x08) == 0) && (timeout > EC_LOCALDELAY))
+            {
+               osal_usleep(EC_LOCALDELAY);
+            }
          }
-      }
-      while (((wkc <= 0) || ((SMstat & 0x08) == 0)) && (osal_timer_is_expired(&timer) == FALSE));
+         while (((wkc <= 0) || ((SMstat & 0x08) == 0)) && (osal_timer_is_expired(&timer) == FALSE));
 
-      if ((wkc > 0) && ((SMstat & 0x08) > 0)) /* read mailbox available ? */
-      {
-         mbxro = context->slavelist[slave].mbx_ro;
-         mbxh = (ec_mbxheadert *)mbx;
-         do
+         if ((wkc > 0) && ((SMstat & 0x08) > 0)) /* read mailbox available ? */
          {
+            mbxro = context->slavelist[slave].mbx_ro;
+            mbxh = (ec_mbxheadert *)mbx;
             wkc = ecx_FPRD(context->port, configadr, mbxro, mbxl, mbx, EC_TIMEOUTRET); /* get mailbox */
-            if ((wkc > 0) && ((mbxh->mbxtype & 0x0f) == 0x00)) /* Mailbox error response? */
+            if (wkc > 0)
             {
-               MBXEp = (ec_mbxerrort *)mbx;
-               ecx_mbxerror(context, slave, etohs(MBXEp->Detail));
-               wkc = 0; /* prevent emergency to cascade up, it is already handled. */
-            }
-            else if ((wkc > 0) && ((mbxh->mbxtype & 0x0f) == ECT_MBXT_COE)) /* CoE response? */
-            {
-               EMp = (ec_emcyt *)mbx;
-               if ((etohs(EMp->CANOpen) >> 12) == 0x01) /* Emergency request? */
+               /* Cnt is 3 bits (ETG.1000.4 Table 29), bit 7 is reserved */
+               cnt = (uint8)((mbxh->mbxtype >> 4) & 0x07);
+               if (after_repeat && (cnt != 0) && (cnt == context->slavelist[slave].mbx_rcnt))
                {
-                  ecx_mbxemergencyerror(context, slave, etohs(EMp->ErrorCode), EMp->ErrorReg,
-                          EMp->bData, etohs(EMp->w1), etohs(EMp->w2));
-                  wkc = 0; /* prevent emergency to cascade up, it is already handled. */
+                  /* the repeat re-sent a mailbox we already have (ETG.1000.4 6.7.1 Fig. 35) */
+                  EC_PRINT("Slave %d: discarded repeated mailbox, Cnt %d\n", slave, cnt);
+                  wkc = 0;
+                  consumed = TRUE;
                }
-            }
-            else if ((wkc > 0) && ((mbxh->mbxtype & 0x0f) == ECT_MBXT_EOE)) /* EoE response? */
-            {
-               ec_EOEt * eoembx = (ec_EOEt *)mbx;
-               uint16 frameinfo1 = etohs(eoembx->frameinfo1);
-               /* All non fragment data frame types are expected to be handled by
-               * slave send/receive API if the EoE hook is set
-               */
-               if (EOE_HDR_FRAME_TYPE_GET(frameinfo1) == EOE_FRAG_DATA)
+               else
                {
-                  if (context->EOEhook)
+                  context->slavelist[slave].mbx_rcnt = cnt;
+                  if ((mbxh->mbxtype & 0x0f) == 0x00) /* Mailbox error response? */
                   {
-                     if (context->EOEhook(context, slave, eoembx) > 0)
+                     MBXEp = (ec_mbxerrort *)mbx;
+                     ecx_mbxerror(context, slave, etohs(MBXEp->Detail));
+                     wkc = 0; /* prevent emergency to cascade up, it is already handled. */
+                     consumed = TRUE;
+                  }
+                  else if ((mbxh->mbxtype & 0x0f) == ECT_MBXT_COE) /* CoE response? */
+                  {
+                     EMp = (ec_emcyt *)mbx;
+                     if ((etohs(EMp->CANOpen) >> 12) == 0x01) /* Emergency request? */
                      {
-                        /* Fragment handled by EoE hook */
-                        wkc = 0;
+                        ecx_mbxemergencyerror(context, slave, etohs(EMp->ErrorCode), EMp->ErrorReg,
+                                EMp->bData, etohs(EMp->w1), etohs(EMp->w2));
+                        wkc = 0; /* prevent emergency to cascade up, it is already handled. */
+                        consumed = TRUE;
+                     }
+                  }
+                  else if ((mbxh->mbxtype & 0x0f) == ECT_MBXT_EOE) /* EoE response? */
+                  {
+                     ec_EOEt * eoembx = (ec_EOEt *)mbx;
+                     uint16 frameinfo1 = etohs(eoembx->frameinfo1);
+                     /* All non fragment data frame types are expected to be handled by
+                     * slave send/receive API if the EoE hook is set
+                     */
+                     if (EOE_HDR_FRAME_TYPE_GET(frameinfo1) == EOE_FRAG_DATA)
+                     {
+                        if (context->EOEhook)
+                        {
+                           if (context->EOEhook(context, slave, eoembx) > 0)
+                           {
+                              /* Fragment handled by EoE hook */
+                              wkc = 0;
+                              consumed = TRUE;
+                           }
+                        }
                      }
                   }
                }
+               after_repeat = FALSE;
             }
             else
             {
-               if (wkc <= 0) /* read mailbox lost */
+               /* read mailbox lost */
+               SMstat ^= 0x0200; /* toggle repeat request */
+               SMstat = htoes(SMstat);
+               wkc2 = ecx_FPWR(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
+               SMstat = etohs(SMstat);
+               do /* wait for toggle ack */
                {
-                  SMstat ^= 0x0200; /* toggle repeat request */
-                  SMstat = htoes(SMstat);
-                  wkc2 = ecx_FPWR(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
-                  SMstat = etohs(SMstat);
-                  do /* wait for toggle ack */
-                  {
-                     wkc2 = ecx_FPRD(context->port, configadr, ECT_REG_SM1CONTR, sizeof(SMcontr), &SMcontr, EC_TIMEOUTRET);
-                   } while (((wkc2 <= 0) || ((SMcontr & 0x02) != (HI_BYTE(SMstat) & 0x02))) && (osal_timer_is_expired(&timer) == FALSE));
-                  do /* wait for read mailbox available */
-                  {
-                     wkc2 = ecx_FPRD(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
-                     SMstat = etohs(SMstat);
-                     if (((SMstat & 0x08) == 0) && (timeout > EC_LOCALDELAY))
-                     {
-                        osal_usleep(EC_LOCALDELAY);
-                     }
-                  } while (((wkc2 <= 0) || ((SMstat & 0x08) == 0)) && (osal_timer_is_expired(&timer) == FALSE));
-               }
+                  wkc2 = ecx_FPRD(context->port, configadr, ECT_REG_SM1CONTR, sizeof(SMcontr), &SMcontr, EC_TIMEOUTRET);
+               } while (((wkc2 <= 0) || ((SMcontr & 0x02) != (HI_BYTE(SMstat) & 0x02))) && (osal_timer_is_expired(&timer) == FALSE));
+               /* the top of the loop waits for the read mailbox to be available */
+               after_repeat = TRUE;
+               consumed = TRUE;
             }
-         } while ((wkc <= 0) && (osal_timer_is_expired(&timer) == FALSE)); /* if WKC<=0 repeat */
-      }
-      else /* no read mailbox available */
-      {
-         if (wkc > 0)
+         }
+         else if (wkc > 0) /* no read mailbox available */
+         {
             wkc = EC_TIMEOUT;
+         }
       }
+      while (consumed && (osal_timer_is_expired(&timer) == FALSE));
    }
 
    return wkc;
