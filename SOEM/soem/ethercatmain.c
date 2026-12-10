@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: bound the EEPROM cache; a chunk that
+ * crosses its end stores only the bytes that fit. Licensed under the same
+ * terms as SOEM (GPL-2.0 with eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: repeat an unacknowledged mailbox write and
  * check the SyncManager. Licensed under the same terms as SOEM (GPL-2.0 with
  * eCos exception). */
@@ -348,7 +351,8 @@ uint8 ecx_siigetbyte(ecx_contextt *context, uint16 slave, uint16 address)
    uint64 edat64;
    uint32 edat32;
    uint16 mapw, mapb;
-   int lp,cnt;
+   int lp,n;
+   uint8 tmp[8];
    uint8 retval;
 
    retval = 0xff;
@@ -361,7 +365,7 @@ uint8 ecx_siigetbyte(ecx_contextt *context, uint16 slave, uint16 address)
    {
       mapw = address >> 5;
       mapb = address - (mapw << 5);
-      if (context->esimap[mapw] & (uint32)(1 << mapb))
+      if (context->esimap[mapw] & ((uint32)1 << mapb))
       {
          /* byte is already in buffer */
          retval = context->esibuf[address];
@@ -373,26 +377,31 @@ uint8 ecx_siigetbyte(ecx_contextt *context, uint16 slave, uint16 address)
          ecx_eeprom2master(context, slave); /* set eeprom control to master */
          eadr = address >> 1;
          edat64 = ecx_readeepromFP (context, configadr, eadr, EC_TIMEOUTEEP);
+         n = (context->slavelist[slave].eep_8byte) ? 8 : 4;
+         if (((int)(eadr << 1) + n) > (EC_MAXEEPBUF))
+         {
+            /* the chunk crosses the end of the cache: keep what fits */
+            n = (EC_MAXEEPBUF) - (int)(eadr << 1);
+         }
          /* 8 byte response */
          if (context->slavelist[slave].eep_8byte)
          {
-            put_unaligned64(edat64, &(context->esibuf[eadr << 1]));
-            cnt = 8;
+            put_unaligned64(edat64, tmp);
          }
          /* 4 byte response */
          else
          {
             edat32 = (uint32)edat64;
-            put_unaligned32(edat32, &(context->esibuf[eadr << 1]));
-            cnt = 4;
+            put_unaligned32(edat32, tmp);
          }
+         memcpy(&(context->esibuf[eadr << 1]), tmp, n);
          /* find bitmap location */
          mapw = eadr >> 4;
          mapb = (eadr << 1) - (mapw << 5);
-         for(lp = 0 ; lp < cnt ; lp++)
+         for(lp = 0 ; lp < n ; lp++)
          {
             /* set bitmap for each byte that is read */
-            context->esimap[mapw] |= (1 << mapb);
+            context->esimap[mapw] |= ((uint32)1 << mapb);
             mapb++;
             if (mapb > 31)
             {

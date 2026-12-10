@@ -1,4 +1,7 @@
-﻿/* Modified by Duatic AG, 2026-12-10: broadcast INIT without Ack; acknowledge
+﻿/* Modified by Duatic AG, 2026-12-10: map the SII sync manager enable flags to
+ * the register. Licensed under the same terms as SOEM (GPL-2.0 with eCos
+ * exception). */
+/* Modified by Duatic AG, 2026-12-10: broadcast INIT without Ack; acknowledge
  * only complex slaves still in error. Licensed under the same terms as SOEM
  * (GPL-2.0 with eCos exception). */
 /*
@@ -329,6 +332,20 @@ static int ecx_lookup_prev_sii(ecx_contextt *context, uint16 slave)
    return 0;
 }
 
+/* ETG.2010 Table 11: SII byte 6 holds enable (bit 0), fixed content (1),
+ * virtual (2) and opOnly (3). It is not register content: bit 1 of ESC
+ * register 0x0806 is the repeat request. */
+static uint32 ecx_sii_smflags(const ec_eepromSMt *SM)
+{
+   uint32 act = (SM->Activate & 0x01);
+
+   if (SM->Activate & 0x04)
+   {
+      act = 0;                                  /* virtual SyncManager: no hardware resource */
+   }
+   return (uint32)SM->Creg + (act << 16);
+}
+
 /** Enumerate and init all slaves.
  *
  * @param[in] context      = context struct
@@ -561,14 +578,14 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
                context->slavelist[slave].SM[0].StartAddr = htoes(context->eepSM->PhStart);
                context->slavelist[slave].SM[0].SMlength = htoes(context->eepSM->Plength);
                context->slavelist[slave].SM[0].SMflags =
-                  htoel((context->eepSM->Creg) + (context->eepSM->Activate << 16));
+                  htoel(ecx_sii_smflags(context->eepSM));
                SMc = 1;
                while ((SMc < EC_MAXSM) &&  ecx_siiSMnext(context, slave, context->eepSM, SMc))
                {
                   context->slavelist[slave].SM[SMc].StartAddr = htoes(context->eepSM->PhStart);
                   context->slavelist[slave].SM[SMc].SMlength = htoes(context->eepSM->Plength);
                   context->slavelist[slave].SM[SMc].SMflags =
-                     htoel((context->eepSM->Creg) + (context->eepSM->Activate << 16));
+                     htoel(ecx_sii_smflags(context->eepSM));
                   SMc++;
                }
             }
