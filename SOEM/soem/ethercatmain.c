@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: repeat an unacknowledged mailbox write and
+ * check the SyncManager. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: do not toggle the repeat request after a
  * consumed mailbox; check the mailbox counter after a repeat. Licensed under the same terms as
  * SOEM (GPL-2.0 with eCos exception). */
@@ -30,6 +33,8 @@
 
 /** delay in us for eeprom ready loop */
 #define EC_LOCALDELAY  200
+/** a mailbox write that is not acknowledged is tried this many times in all */
+#define EC_MBXSEND_ATTEMPTS 3
 
 /** record for ethercat eeprom communications */
 PACKED_BEGIN
@@ -975,6 +980,7 @@ int ecx_mbxsend(ecx_contextt *context, uint16 slave,ec_mbxbuft *mbx, int timeout
 {
    uint16 mbxwo,mbxl,configadr;
    int wkc;
+   int attempt;
 
    wkc = 0;
    configadr = context->slavelist[slave].configadr;
@@ -985,7 +991,21 @@ int ecx_mbxsend(ecx_contextt *context, uint16 slave,ec_mbxbuft *mbx, int timeout
       {
          mbxwo = context->slavelist[slave].mbx_wo;
          /* write slave in mailbox */
-         wkc = ecx_FPWR(context->port, configadr, mbxwo, mbxl, mbx, EC_TIMEOUTRET3);
+         for (attempt = 0; (attempt < EC_MBXSEND_ATTEMPTS) && (wkc <= 0); attempt++)
+         {
+            wkc = ecx_FPWR(context->port, configadr, mbxwo, mbxl, mbx, EC_TIMEOUTRET3);
+         }
+         if (wkc <= 0)
+         {
+            /* The write may have landed with only its reply lost: a repeat is then refused by the full mailbox
+             * (WKC 0). We waited for the mailbox to be empty above, so a full one holds our data. */
+            uint8 sm0stat = 0;
+            if ((ecx_FPRD(context->port, configadr, ECT_REG_SM0STAT, sizeof(sm0stat), &sm0stat, EC_TIMEOUTRET) > 0) &&
+                ((sm0stat & 0x08) != 0))
+            {
+               wkc = 1;
+            }
+         }
       }
       else
       {
