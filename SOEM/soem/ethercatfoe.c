@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: acknowledge a Busy answer to an FoE read
+ * and go on (ETG.1020 18.2). Licensed under the same terms as SOEM (GPL-2.0
+ * with eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: count an FoE mailbox write as delivered
  * when the SyncManager is full after unacknowledged repeats. Licensed under the
  * same terms as SOEM (GPL-2.0 with eCos exception). */
@@ -258,6 +261,7 @@ int ecx_FOEread_ex(ecx_contextt *context, uint16 slave, char *filename, uint32 p
    int32 dataread = 0;
    int32 buffersize;
    uint32 packetnumber, prevpacket = 0;
+   int busy = 0;
    int maxsend, maxrecv;
    int fnsize, segmentdata;
    ec_mbxbuft MbxIn, MbxOut;
@@ -323,6 +327,7 @@ int ecx_FOEread_ex(ecx_contextt *context, uint16 slave, char *filename, uint32 p
             break;
          }
          prevpacket = packetnumber;
+         busy = 0;
          memcpy(p, &((uint8 *)&MbxIn)[EC_FOEOVERHEAD], segmentdata);
          dataread += segmentdata;
          p = (uint8 *)p + segmentdata;
@@ -350,6 +355,22 @@ int ecx_FOEread_ex(ecx_contextt *context, uint16 slave, char *filename, uint32 p
       {
          /* FoE error */
          wkc = ecx_FOEerror(aFOEp, result);
+      }
+      else if (aFOEp->OpCode == ECT_FOE_BUSY)
+      {
+         /* ETG.1020 18.2 Fig. 11: every Busy is answered with an Ack of the last packet number (0 before the first
+          * data packet); the drive then goes on */
+         if (++busy > EC_FOE_MAXBUSY)
+         {
+            wkc = 0; /* becomes the Timeout outcome in ecat_interface's make_foe_outcome */
+         }
+         else
+         {
+            osal_usleep(EC_FOE_BUSYPAUSE);
+            ecx_FOEbuild(context, slave, &MbxOut, ECT_FOE_ACK, prevpacket, NULL, 0);
+            wkc = ecx_FOEsend(context, slave, (ec_mbxbuft *)&MbxOut);
+            worktodo = (wkc > 0);
+         }
       }
       else
       {
