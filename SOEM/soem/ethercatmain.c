@@ -13,6 +13,9 @@
 /* Modified by Duatic AG, 2026-12-10: do not report INIT and PRE_OP as BOOT in
  * ecx_readstate. Licensed under the same terms as SOEM (GPL-2.0 with eCos
  * exception). */
+/* Modified by Duatic AG, 2026-12-10: fail on TX errors, bound the index stack,
+ * no repeated waits after a timeout. Licensed under the same terms as SOEM
+ * (GPL-2.0 with eCos exception). */
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -1809,6 +1812,10 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   sublength = context->grouplist[group].IOsegment[currentsegment++];
                }
                /* get new index */
+               if (context->idxstack->pushed >= EC_MAXBUF)
+               {
+                  return 0;                               /* no room to remember another frame */
+               }
                idx = ecx_getindex(context->port);
                w1 = LO_WORD(LogAdr);
                w2 = HI_WORD(LogAdr);
@@ -1823,7 +1830,11 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   first = FALSE;
                }
                /* send frame */
-               ecx_outframe_red(context->port, idx);
+               if (ecx_outframe_red(context->port, idx) <= 0)
+               {
+                  ecx_setbufstat(context->port, idx, EC_BUF_EMPTY);   /* the frame never left: nobody waits for it */
+                  return 0;
+               }
                /* push index and data pointer on stack */
                ecx_pushindex(context, idx, data, sublength);
                length -= sublength;
@@ -1847,6 +1858,10 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   sublength = length;
                }
                /* get new index */
+               if (context->idxstack->pushed >= EC_MAXBUF)
+               {
+                  return 0;                               /* no room to remember another frame */
+               }
                idx = ecx_getindex(context->port);
                w1 = LO_WORD(LogAdr);
                w2 = HI_WORD(LogAdr);
@@ -1861,7 +1876,11 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   first = FALSE;
                }
                /* send frame */
-               ecx_outframe_red(context->port, idx);
+               if (ecx_outframe_red(context->port, idx) <= 0)
+               {
+                  ecx_setbufstat(context->port, idx, EC_BUF_EMPTY);   /* the frame never left: nobody waits for it */
+                  return 0;
+               }
                /* push index and data pointer on stack */
                ecx_pushindex(context, idx, data, sublength);
                length -= sublength;
@@ -1888,6 +1907,10 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
          {
             sublength = context->grouplist[group].IOsegment[currentsegment++];
             /* get new index */
+            if (context->idxstack->pushed >= EC_MAXBUF)
+            {
+               return 0;                               /* no room to remember another frame */
+            }
             idx = ecx_getindex(context->port);
             w1 = LO_WORD(LogAdr);
             w2 = HI_WORD(LogAdr);
@@ -1902,7 +1925,11 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                first = FALSE;
             }
             /* send frame */
-            ecx_outframe_red(context->port, idx);
+            if (ecx_outframe_red(context->port, idx) <= 0)
+            {
+               ecx_setbufstat(context->port, idx, EC_BUF_EMPTY);   /* the frame never left: nobody waits for it */
+               return 0;
+            }
             /* push index and data pointer on stack.
              * the iomapinputoffset compensate for where the inputs are stored 
              * in the IOmap if we use an overlapping IOmap. If a regular IOmap
@@ -1982,6 +2009,10 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
    {
       idx = context->idxstack->idx[pos];
       wkc2 = ecx_waitinframe(context->port, context->idxstack->idx[pos], timeout);
+      if (wkc2 <= EC_NOFRAME)
+      {
+         timeout = 0;      /* the first frame timed out: the rest were sent back to back, so they are already there or lost */
+      }
       /* check if there is input data in frame */
       if (wkc2 > EC_NOFRAME)
       {
