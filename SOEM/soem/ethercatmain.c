@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: check config and EEPROM register accesses;
+ * bound mailbox and FMMU data. Licensed under the same terms as SOEM (GPL-2.0
+ * with eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: bound the EEPROM cache; a chunk that
  * crosses its end stores only the bytes that fit. Licensed under the same
  * terms as SOEM (GPL-2.0 with eCos exception). */
@@ -1266,7 +1269,10 @@ int ecx_eeprom2master(ecx_contextt *context, uint16 slave)
          wkc = ecx_FPWR(context->port, configadr, ECT_REG_EEPCFG, sizeof(eepctl), &eepctl , EC_TIMEOUTRET); /* set Eeprom to master */
       }
       while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
-      context->slavelist[slave].eep_pdi = 0;
+      if (wkc > 0)
+      {
+         context->slavelist[slave].eep_pdi = 0;
+      }
    }
 
    return wkc;
@@ -1292,7 +1298,10 @@ int ecx_eeprom2pdi(ecx_contextt *context, uint16 slave)
          wkc = ecx_FPWR(context->port, configadr, ECT_REG_EEPCFG, sizeof(eepctl), &eepctl , EC_TIMEOUTRET); /* set Eeprom to PDI */
       }
       while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
-      context->slavelist[slave].eep_pdi = 1;
+      if (wkc > 0)
+      {
+         context->slavelist[slave].eep_pdi = 1;
+      }
    }
 
    return wkc;
@@ -1484,7 +1493,7 @@ uint16 ecx_eeprom_waitnotbusyFP(ecx_contextt *context, uint16 configadr,uint16 *
       *estat = etohs(*estat);
    }
    while (((wkc <= 0) || ((*estat & EC_ESTAT_BUSY) > 0)) && (osal_timer_is_expired(&timer) == FALSE)); /* wait for eeprom ready */
-   if ((*estat & EC_ESTAT_BUSY) == 0)
+   if ((wkc > 0) && ((*estat & EC_ESTAT_BUSY) == 0))
    {
       retval = 1;
    }
@@ -1528,7 +1537,7 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
             wkc=ecx_FPWR(context->port, configadr, ECT_REG_EEPCTL, sizeof(ed), &ed, EC_TIMEOUTRET);
          }
          while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
-         if (wkc)
+         if (wkc > 0)
          {
             osal_usleep(EC_LOCALDELAY);
             estat = 0x0000;
@@ -1550,6 +1559,10 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
                         wkc=ecx_FPRD(context->port, configadr, ECT_REG_EEPDAT, sizeof(edat64), &edat64, EC_TIMEOUTRET);
                      }
                      while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
+                     if (wkc <= 0)
+                     {
+                        edat64 = 0; /* lost data read is not valid data */
+                     }
                   }
                   else
                   {
@@ -1559,7 +1572,7 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
                         wkc=ecx_FPRD(context->port, configadr, ECT_REG_EEPDAT, sizeof(edat32), &edat32, EC_TIMEOUTRET);
                      }
                      while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
-                     edat64=(uint64)edat32;
+                     edat64 = (wkc > 0) ? (uint64)edat32 : 0;
                   }
                }
             }

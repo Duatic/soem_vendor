@@ -4,6 +4,9 @@
 /* Modified by Duatic AG, 2026-12-10: broadcast INIT without Ack; acknowledge
  * only complex slaves still in error. Licensed under the same terms as SOEM
  * (GPL-2.0 with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: check config and EEPROM register accesses;
+ * bound mailbox and FMMU data. Licensed under the same terms as SOEM (GPL-2.0
+ * with eCos exception). */
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -166,14 +169,14 @@ int ecx_detect_slaves(ecx_contextt *context)
    if (wkc > 0)
    {
       /* this is strictly "less than" since the master is "slave 0" */
-      if (wkc < EC_MAXSLAVE)
+      if (wkc < context->maxslave)
       {
          *(context->slavecount) = wkc;
       }
       else
       {
-         EC_PRINT("Error: too many slaves on network: num_slaves=%d, EC_MAXSLAVE=%d\n",
-               wkc, EC_MAXSLAVE);
+         EC_PRINT("Error: too many slaves on network: num_slaves=%d, maxslave=%d\n",
+               wkc, context->maxslave);
          return EC_SLAVECOUNTEXCEEDED;
       }
    }
@@ -346,21 +349,54 @@ static uint32 ecx_sii_smflags(const ec_eepromSMt *SM)
    return (uint32)SM->Creg + (act << 16);
 }
 
+#define EC_CONFIG_RETRIES 3
+
+/* Auto-increment write of a 16 bit value, repeated when no frame came back.
+ * Only for idempotent register writes. */
+static int ecx_apwr_retry(ecx_contextt *context, uint16 ADP, uint16 ADO, uint16 data)
+{
+   int wkc, n = 0;
+
+   do
+   {
+      wkc = ecx_APWRw(context->port, ADP, ADO, data, EC_TIMEOUTRET3);
+   }
+   while ((wkc <= 0) && (++n < EC_CONFIG_RETRIES));
+   return wkc;
+}
+
+/* Configured-address write, repeated when no frame came back. Only for
+ * idempotent register writes. */
+static int ecx_fpwr_retry(ecx_contextt *context, uint16 configadr, uint16 ADO, uint16 length, void *data)
+{
+   int wkc, n = 0;
+
+   do
+   {
+      wkc = ecx_FPWR(context->port, configadr, ADO, length, data, EC_TIMEOUTRET3);
+   }
+   while ((wkc <= 0) && (++n < EC_CONFIG_RETRIES));
+   return wkc;
+}
+
 /** Enumerate and init all slaves.
  *
  * @param[in] context      = context struct
  * @param[in] usetable     = TRUE when using configtable to init slaves, FALSE otherwise
- * @return Workcounter of slave discover datagram = number of slaves found
+ * @return Workcounter of slave discover datagram = number of slaves found,
+ *         0 if no slave was found or if a slave node address could not be
+ *         set (an error is pushed for the latter; *(context->slavecount) then
+ *         still holds the number of detected slaves)
  */
 int ecx_config_init(ecx_contextt *context, uint8 usetable)
 {
    uint16 slave, ADPh, configadr, ssigen;
-   uint16 topology, estat;
-   int16 topoc, slavec, aliasadr;
+   uint16 topology, estat, aliasadr;
+   int16 topoc, slavec;
    uint8 b,h;
    uint8 SMc;
    uint32 eedat;
-   int wkc, cindex, nSM;
+   int wkc, cindex, nSM, n, ewkc;
    uint16 val16;
 
    EC_PRINT("ec_config_init %d\n",usetable);
@@ -376,7 +412,7 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
          context->slavelist[slave].Itype = etohs(val16);
          /* a node offset is used to improve readability of network frames */
          /* this has no impact on the number of addressable slaves (auto wrap around) */
-         ecx_APWRw(context->port, ADPh, ECT_REG_STADR, htoes(slave + EC_NODEOFFSET) , EC_TIMEOUTRET3); /* set node address of slave */
+         (void)ecx_apwr_retry(context, ADPh, ECT_REG_STADR, htoes(slave + EC_NODEOFFSET)); /* set node address of slave */
          if (slave == 1)
          {
             b = 1; /* kill non ecat frames for first slave */
@@ -385,15 +421,33 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
          {
             b = 0; /* pass all frames for following slaves */
          }
-         ecx_APWRw(context->port, ADPh, ECT_REG_DLCTL, htoes(b), EC_TIMEOUTRET3); /* set non ecat frame behaviour */
+         (void)ecx_apwr_retry(context, ADPh, ECT_REG_DLCTL, htoes(b)); /* set non ecat frame behaviour; stays auto-increment addressed */
          configadr = ecx_APRDw(context->port, ADPh, ECT_REG_STADR, EC_TIMEOUTRET3);
          configadr = etohs(configadr);
+         /* verify the node address, repeat write and read-back if it differs */
+         for (n = 1; (configadr != (uint16)(slave + EC_NODEOFFSET)) && (n < EC_CONFIG_RETRIES); n++)
+         {
+            (void)ecx_apwr_retry(context, ADPh, ECT_REG_STADR, htoes(slave + EC_NODEOFFSET));
+            configadr = ecx_APRDw(context->port, ADPh, ECT_REG_STADR, EC_TIMEOUTRET3);
+            configadr = etohs(configadr);
+         }
+         if (configadr != (uint16)(slave + EC_NODEOFFSET))
+         {
+            ecx_packeterror(context, slave, ECT_REG_STADR, 0, 1);
+            return 0;
+         }
          context->slavelist[slave].configadr = configadr;
+         aliasadr = 0;
          ecx_FPRD(context->port, configadr, ECT_REG_ALIAS, sizeof(aliasadr), &aliasadr, EC_TIMEOUTRET3);
          context->slavelist[slave].aliasadr = etohs(aliasadr);
-         ecx_FPRD(context->port, configadr, ECT_REG_EEPSTAT, sizeof(estat), &estat, EC_TIMEOUTRET3);
+         estat = 0;
+         ewkc = 0;
+         for (n = 0; (ewkc <= 0) && (n < EC_CONFIG_RETRIES); n++)
+         {
+            ewkc = ecx_FPRD(context->port, configadr, ECT_REG_EEPSTAT, sizeof(estat), &estat, EC_TIMEOUTRET3);
+         }
          estat = etohs(estat);
-         if (estat & EC_ESTAT_R64) /* check if slave can read 8 byte chunks */
+         if ((ewkc > 0) && (estat & EC_ESTAT_R64)) /* check if slave can read 8 byte chunks */
          {
             context->slavelist[slave].eep_8byte = 1;
          }
@@ -422,6 +476,12 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
          eedat = ecx_readeeprom2(context, slave, EC_TIMEOUTEEP); /* write mailbox address and mailboxsize */
          context->slavelist[slave].mbx_wo = (uint16)LO_WORD(etohl(eedat));
          context->slavelist[slave].mbx_l = (uint16)HI_WORD(etohl(eedat));
+         if (context->slavelist[slave].mbx_l > EC_MAXMBX)
+         {
+            ecx_packeterror(context, slave, 0, 0, 1);
+            context->slavelist[slave].mbx_wo = 0;
+            context->slavelist[slave].mbx_l = 0;
+         }
          if (context->slavelist[slave].mbx_l > 0)
          {
             ecx_readeeprom1(context, slave, ECT_SII_TXMBXADR); /* read mailbox offset */
@@ -438,7 +498,18 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
             {
                context->slavelist[slave].mbx_rl = context->slavelist[slave].mbx_l;
             }
-            ecx_readeeprom1(context, slave, ECT_SII_MBXPROTO);
+            if (context->slavelist[slave].mbx_rl > EC_MAXMBX)
+            {
+               ecx_packeterror(context, slave, 0, 0, 1);
+               context->slavelist[slave].mbx_wo = 0;
+               context->slavelist[slave].mbx_l = 0;
+               context->slavelist[slave].mbx_ro = 0;
+               context->slavelist[slave].mbx_rl = 0;
+            }
+            else
+            {
+               ecx_readeeprom1(context, slave, ECT_SII_MBXPROTO);
+            }
          }
          configadr = context->slavelist[slave].configadr;
          val16 = ecx_FPRDw(context->port, configadr, ECT_REG_ESCSUP, EC_TIMEOUTRET3);
@@ -618,6 +689,8 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
                EC_PRINT("Slave %d has no proper mailbox in configuration, try default.\n", slave);
                context->slavelist[slave].SM[0].StartAddr = htoes(0x1000);
                context->slavelist[slave].SM[0].SMlength = htoes(0x0080);
+               context->slavelist[slave].mbx_wo = 0x1000;
+               context->slavelist[slave].mbx_l = 0x0080;
                context->slavelist[slave].SM[0].SMflags = htoel(EC_DEFAULTMBXSM0);
                context->slavelist[slave].SMtype[0] = 1;
             }
@@ -626,13 +699,18 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
                EC_PRINT("Slave %d has no proper mailbox out configuration, try default.\n", slave);
                context->slavelist[slave].SM[1].StartAddr = htoes(0x1080);
                context->slavelist[slave].SM[1].SMlength = htoes(0x0080);
+               context->slavelist[slave].mbx_ro = 0x1080;
+               context->slavelist[slave].mbx_rl = 0x0080;
                context->slavelist[slave].SM[1].SMflags = htoel(EC_DEFAULTMBXSM1);
                context->slavelist[slave].SMtype[1] = 2;
             }
             /* program SM0 mailbox in and SM1 mailbox out for slave */
             /* writing both SM in one datagram will solve timing issue in old NETX */
-            ecx_FPWR(context->port, configadr, ECT_REG_SM0, sizeof(ec_smt) * 2,
-               &(context->slavelist[slave].SM[0]), EC_TIMEOUTRET3);
+            if (ecx_fpwr_retry(context, configadr, ECT_REG_SM0, sizeof(ec_smt) * 2,
+               &(context->slavelist[slave].SM[0])) <= 0)
+            {
+               ecx_packeterror(context, slave, ECT_REG_SM0, 0, 1);
+            }
          }
          /* some slaves need eeprom available to PDI in init->preop transition */
          ecx_eeprom2pdi(context, slave);
@@ -959,7 +1037,7 @@ static void ecx_config_create_input_mappings(ecx_contextt *context, void *pIOmap
    FMMUc = context->slavelist[slave].FMMUunused;
    if (context->slavelist[slave].Obits) /* find free FMMU */
    {
-      while (context->slavelist[slave].FMMU[FMMUc].LogStart)
+      while ((FMMUc < EC_MAXFMMU) && context->slavelist[slave].FMMU[FMMUc].LogStart)
       {
          FMMUc++;
       }
@@ -967,6 +1045,11 @@ static void ecx_config_create_input_mappings(ecx_contextt *context, void *pIOmap
    /* search for SM that contribute to the input mapping */
    while ((SMc < (EC_MAXSM - 1)) && (FMMUdone < ((context->slavelist[slave].Ibits + 7) / 8)))
    {
+      if (FMMUc >= EC_MAXFMMU)
+      {
+         ecx_packeterror(context, slave, 0, 0, 1);
+         break;
+      }
       EC_PRINT("    FMMU %d\n", FMMUc);
       while ((SMc < (EC_MAXSM - 1)) && (context->slavelist[slave].SMtype[SMc] != 4))
       {
@@ -1099,6 +1182,11 @@ static void ecx_config_create_output_mappings(ecx_contextt *context, void *pIOma
    /* search for SM that contribute to the output mapping */
    while ((SMc < (EC_MAXSM - 1)) && (FMMUdone < ((context->slavelist[slave].Obits + 7) / 8)))
    {
+      if (FMMUc >= EC_MAXFMMU)
+      {
+         ecx_packeterror(context, slave, 0, 0, 1);
+         break;
+      }
       EC_PRINT("    FMMU %d\n", FMMUc);
       while ((SMc < (EC_MAXSM - 1)) && (context->slavelist[slave].SMtype[SMc] != 3))
       {
