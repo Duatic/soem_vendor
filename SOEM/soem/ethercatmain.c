@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: lock the error list (push, pop, is-error)
+ * with a static mutex. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: check config and EEPROM register accesses;
  * bound mailbox and FMMU data. Licensed under the same terms as SOEM (GPL-2.0
  * with eCos exception). */
@@ -38,6 +41,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 #include "osal.h"
 #include "oshw.h"
 #include "ethercat.h"
@@ -169,6 +173,10 @@ void ec_free_adapters (ec_adaptert * adapter)
    oshw_free_adapters (adapter);
 }
 
+/* Protects the error list and the ecaterror flag; no function holding it
+ * calls another function that takes it. */
+static pthread_mutex_t elist_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 /** Pushes an error on the error list.
  *
  * @param[in] context        = context struct
@@ -176,6 +184,7 @@ void ec_free_adapters (ec_adaptert * adapter)
  */
 void ecx_pusherror(ecx_contextt *context, const ec_errort *Ec)
 {
+   pthread_mutex_lock(&elist_mutex);
    context->elist->Error[context->elist->head] = *Ec;
    context->elist->Error[context->elist->head].Signal = TRUE;
    context->elist->head++;
@@ -192,6 +201,7 @@ void ecx_pusherror(ecx_contextt *context, const ec_errort *Ec)
       context->elist->tail = 0;
    }
    *(context->ecaterror) = TRUE;
+   pthread_mutex_unlock(&elist_mutex);
 }
 
 /** Pops an error from the list.
@@ -202,7 +212,10 @@ void ecx_pusherror(ecx_contextt *context, const ec_errort *Ec)
  */
 boolean ecx_poperror(ecx_contextt *context, ec_errort *Ec)
 {
-   boolean notEmpty = (context->elist->head != context->elist->tail);
+   boolean notEmpty;
+
+   pthread_mutex_lock(&elist_mutex);
+   notEmpty = (context->elist->head != context->elist->tail);
 
    *Ec = context->elist->Error[context->elist->tail];
    context->elist->Error[context->elist->tail].Signal = FALSE;
@@ -218,6 +231,7 @@ boolean ecx_poperror(ecx_contextt *context, ec_errort *Ec)
    {
       *(context->ecaterror) = FALSE;
    }
+   pthread_mutex_unlock(&elist_mutex);
    return notEmpty;
 }
 
@@ -228,7 +242,12 @@ boolean ecx_poperror(ecx_contextt *context, ec_errort *Ec)
  */
 boolean ecx_iserror(ecx_contextt *context)
 {
-   return (context->elist->head != context->elist->tail);
+   boolean result;
+
+   pthread_mutex_lock(&elist_mutex);
+   result = (context->elist->head != context->elist->tail);
+   pthread_mutex_unlock(&elist_mutex);
+   return result;
 }
 
 /** Report packet error
