@@ -29,9 +29,8 @@
 /** 1st sync pulse delay in ns here 100ms */
 #define SyncDelay       ((int32)100000000)
 
-#define EC_DC_RETRIES 3
-
-/* FPRD with retries: a lost frame must not leave the result undefined */
+/* FPRD, tried up to EC_DEFAULTRETRIES times while no frame or WKC 0 came
+ * back: a lost frame must not leave the result undefined */
 static int ecx_dcread(ecx_contextt *context, uint16 slave, uint16 ADO, uint16 length, void *data)
 {
    int wkc, n = 0;
@@ -40,12 +39,13 @@ static int ecx_dcread(ecx_contextt *context, uint16 slave, uint16 ADO, uint16 le
    {
       wkc = ecx_FPRD(context->port, context->slavelist[slave].configadr, ADO, length, data, EC_TIMEOUTRET);
    }
-   while ((wkc <= 0) && (++n < EC_DC_RETRIES));
+   while ((wkc <= 0) && (++n < EC_DEFAULTRETRIES));
    return wkc;
 }
 
-/* FPWR with retries (the registers written here are absolute values, so a
- * repeated write is harmless) */
+/* FPWR, tried up to EC_DEFAULTRETRIES times while no frame or WKC 0 came
+ * back (the registers written here are absolute values, so a repeated write
+ * is harmless) */
 static int ecx_dcwrite(ecx_contextt *context, uint16 slave, uint16 ADO, uint16 length, void *data)
 {
    int wkc, n = 0;
@@ -54,7 +54,7 @@ static int ecx_dcwrite(ecx_contextt *context, uint16 slave, uint16 ADO, uint16 l
    {
       wkc = ecx_FPWR(context->port, context->slavelist[slave].configadr, ADO, length, data, EC_TIMEOUTRET);
    }
-   while ((wkc <= 0) && (++n < EC_DC_RETRIES));
+   while ((wkc <= 0) && (++n < EC_DEFAULTRETRIES));
    return wkc;
 }
 
@@ -348,7 +348,7 @@ boolean ecx_configdc(ecx_contextt *context)
    {
       wkc = ecx_BWR(context->port, 0, ECT_REG_DCTIME0, sizeof(ht), &ht, EC_TIMEOUTRET);
    }
-   while ((wkc <= 0) && (++n < EC_DC_RETRIES));
+   while ((wkc <= 0) && (++n < EC_DEFAULTRETRIES));
    if (wkc <= 0)
    {
       i = 0;

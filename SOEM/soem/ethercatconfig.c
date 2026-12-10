@@ -349,10 +349,8 @@ static uint32 ecx_sii_smflags(const ec_eepromSMt *SM)
    return (uint32)SM->Creg + (act << 16);
 }
 
-#define EC_CONFIG_RETRIES 3
-
-/* Auto-increment write of a 16 bit value, repeated when no frame came back.
- * Only for idempotent register writes. */
+/* Auto-increment write of a 16 bit value, tried up to EC_DEFAULTRETRIES times
+ * while no frame or WKC 0 came back. Only for idempotent register writes. */
 static int ecx_apwr_retry(ecx_contextt *context, uint16 ADP, uint16 ADO, uint16 data)
 {
    int wkc, n = 0;
@@ -361,12 +359,12 @@ static int ecx_apwr_retry(ecx_contextt *context, uint16 ADP, uint16 ADO, uint16 
    {
       wkc = ecx_APWRw(context->port, ADP, ADO, data, EC_TIMEOUTRET3);
    }
-   while ((wkc <= 0) && (++n < EC_CONFIG_RETRIES));
+   while ((wkc <= 0) && (++n < EC_DEFAULTRETRIES));
    return wkc;
 }
 
-/* Configured-address write, repeated when no frame came back. Only for
- * idempotent register writes. */
+/* Configured-address write, tried up to EC_DEFAULTRETRIES times while no
+ * frame or WKC 0 came back. Only for idempotent register writes. */
 static int ecx_fpwr_retry(ecx_contextt *context, uint16 configadr, uint16 ADO, uint16 length, void *data)
 {
    int wkc, n = 0;
@@ -375,7 +373,7 @@ static int ecx_fpwr_retry(ecx_contextt *context, uint16 configadr, uint16 ADO, u
    {
       wkc = ecx_FPWR(context->port, configadr, ADO, length, data, EC_TIMEOUTRET3);
    }
-   while ((wkc <= 0) && (++n < EC_CONFIG_RETRIES));
+   while ((wkc <= 0) && (++n < EC_DEFAULTRETRIES));
    return wkc;
 }
 
@@ -425,7 +423,7 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
          configadr = ecx_APRDw(context->port, ADPh, ECT_REG_STADR, EC_TIMEOUTRET3);
          configadr = etohs(configadr);
          /* verify the node address, repeat write and read-back if it differs */
-         for (n = 1; (configadr != (uint16)(slave + EC_NODEOFFSET)) && (n < EC_CONFIG_RETRIES); n++)
+         for (n = 1; (configadr != (uint16)(slave + EC_NODEOFFSET)) && (n < EC_DEFAULTRETRIES); n++)
          {
             (void)ecx_apwr_retry(context, ADPh, ECT_REG_STADR, htoes(slave + EC_NODEOFFSET));
             configadr = ecx_APRDw(context->port, ADPh, ECT_REG_STADR, EC_TIMEOUTRET3);
@@ -442,7 +440,7 @@ int ecx_config_init(ecx_contextt *context, uint8 usetable)
          context->slavelist[slave].aliasadr = etohs(aliasadr);
          estat = 0;
          ewkc = 0;
-         for (n = 0; (ewkc <= 0) && (n < EC_CONFIG_RETRIES); n++)
+         for (n = 0; (ewkc <= 0) && (n < EC_DEFAULTRETRIES); n++)
          {
             ewkc = ecx_FPRD(context->port, configadr, ECT_REG_EEPSTAT, sizeof(estat), &estat, EC_TIMEOUTRET3);
          }

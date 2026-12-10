@@ -53,8 +53,6 @@ static boolean ecx_readeepromFP_ok(ecx_contextt *context, uint16 configadr, uint
 
 /** delay in us for eeprom ready loop */
 #define EC_LOCALDELAY  200
-/** a mailbox write that is not acknowledged is tried this many times in all */
-#define EC_MBXSEND_ATTEMPTS 3
 
 /** record for ethercat eeprom communications */
 PACKED_BEGIN
@@ -1036,7 +1034,7 @@ int ecx_mbxsend(ecx_contextt *context, uint16 slave,ec_mbxbuft *mbx, int timeout
       {
          mbxwo = context->slavelist[slave].mbx_wo;
          /* write slave in mailbox */
-         for (attempt = 0; (attempt < EC_MBXSEND_ATTEMPTS) && (wkc <= 0); attempt++)
+         for (attempt = 0; (attempt < EC_DEFAULTRETRIES) && (wkc <= 0); attempt++)
          {
             wkc = ecx_FPWR(context->port, configadr, mbxwo, mbxl, mbx, EC_TIMEOUTRET3);
          }
