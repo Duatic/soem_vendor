@@ -9,6 +9,8 @@
 | Commit | `abbf0d42e38d6cfbaa4c1e9e8e07ace651c386fd` ("Fix doxygen build warnings for SOEM 1.4.0 (#312)", 2019-06-13) |
 | Licence | GPL-2.0 with the eCos exception, see `SOEM/LICENSE` (SOEM 2.0 and later are GPLv3, so this package stays on 1.4.0) |
 
+The package builds `SOEM/` directly (`CMakeLists.txt`); our changes are listed in `README.md`.
+
 The import commit contains the unmodified upstream tree (`git archive` of the commit above, 142 files).
 
 ## Check the copy against upstream
