@@ -11,6 +11,10 @@ ROS2 packaging for the Simple Open EtherCAT Master Library [(SOEM)](https://gith
 
 The upstream library is fetched with `FetchContent` from the SOEM repository at the `v1.4.0` commit (`abbf0d4`) and packaged in a ROS compatible way.
 
+The patches in `patches/` are applied on top of that commit:
+
+- `0001-fix-nicdrv-match-replies-to-their-request-and-tag-index-reuse.patch`: SOEM matched a reply to its request by the 8-bit frame index alone and reused the index after a timeout, so a late reply could be copied into another process data segment. The patch sends a generation in the upper bits of the index, stores a frame only if its datagram headers match the request, and drops queued late replies before an index is reused. It changes the Linux network layer only. In redundant (two port) mode the header check is off, because the primary socket receives the secondary dummy frame as a reply.
+
 # Licensing
 
 This package is licensed under BSD 3-Clause [license](./LICENSE).\

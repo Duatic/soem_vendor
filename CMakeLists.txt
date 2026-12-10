@@ -8,16 +8,55 @@ find_package(ament_cmake REQUIRED)
 include(FetchContent)
 # Debian package builds disconnect FetchContent; SOEM is fetched at its pinned commit regardless
 set(FETCHCONTENT_FULLY_DISCONNECTED OFF)
+set(SOEM_GIT_TAG abbf0d42e38d6cfbaa4c1e9e8e07ace651c386fd)  # v1.4.0
 FetchContent_Declare(
     soem
     GIT_REPOSITORY https://github.com/OpenEtherCATsociety/SOEM
-    GIT_TAG        abbf0d42e38d6cfbaa4c1e9e8e07ace651c386fd  # v1.4.0
+    GIT_TAG        ${SOEM_GIT_TAG}
 )
 
 FetchContent_GetProperties(soem)
 # Make sure that we only download it once
 if(NOT soem_POPULATED)
     FetchContent_Populate(soem)
+endif()
+
+# Apply our patches to the pinned commit; reapply only when the commit or the patch set changed, so a reconfigure does not
+# touch the sources and rebuild everything that includes them. A source directory given with
+# FETCHCONTENT_SOURCE_DIR_SOEM belongs to the developer and is left alone.
+file(GLOB SOEM_PATCHES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch)
+if(FETCHCONTENT_SOURCE_DIR_SOEM)
+    message(WARNING "Using ${FETCHCONTENT_SOURCE_DIR_SOEM} as is, without applying ${SOEM_PATCHES}")
+else()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SOEM_PATCHES})
+    set(SOEM_PATCHES_CONTENT "${SOEM_GIT_TAG}")
+    foreach(PATCH ${SOEM_PATCHES})
+        file(READ ${PATCH} PATCH_CONTENT)
+        string(APPEND SOEM_PATCHES_CONTENT "${PATCH_CONTENT}")
+    endforeach()
+    string(SHA256 SOEM_PATCHES_HASH "${SOEM_PATCHES_CONTENT}")
+    # Kept inside the fetched tree, so a fresh clone starts without it
+    set(SOEM_PATCHES_STAMP ${soem_SOURCE_DIR}/.git/duatic-patches.sha256)
+    set(SOEM_PATCHES_APPLIED "")
+    if(EXISTS ${SOEM_PATCHES_STAMP})
+        file(READ ${SOEM_PATCHES_STAMP} SOEM_PATCHES_APPLIED)
+    endif()
+    if(NOT SOEM_PATCHES_APPLIED STREQUAL SOEM_PATCHES_HASH)
+        find_package(Git REQUIRED)
+        execute_process(COMMAND ${GIT_EXECUTABLE} reset --hard --quiet
+            WORKING_DIRECTORY ${soem_SOURCE_DIR} RESULT_VARIABLE SOEM_PATCH_RESULT)
+        if(NOT SOEM_PATCH_RESULT EQUAL 0)
+            message(FATAL_ERROR "Could not reset ${soem_SOURCE_DIR}")
+        endif()
+        foreach(PATCH ${SOEM_PATCHES})
+            execute_process(COMMAND ${GIT_EXECUTABLE} apply --whitespace=nowarn ${PATCH}
+                WORKING_DIRECTORY ${soem_SOURCE_DIR} RESULT_VARIABLE SOEM_PATCH_RESULT)
+            if(NOT SOEM_PATCH_RESULT EQUAL 0)
+                message(FATAL_ERROR "Could not apply ${PATCH}")
+            endif()
+        endforeach()
+        file(WRITE ${SOEM_PATCHES_STAMP} "${SOEM_PATCHES_HASH}")
+    endif()
 endif()
 
 
