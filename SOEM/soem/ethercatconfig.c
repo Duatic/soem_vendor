@@ -1,4 +1,7 @@
-﻿/*
+﻿/* Modified by Duatic AG, 2026-12-10: broadcast INIT without Ack; acknowledge
+ * only complex slaves still in error. Licensed under the same terms as SOEM
+ * (GPL-2.0 with eCos exception). */
+/*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
  */
@@ -116,6 +119,32 @@ void ecx_init_context(ecx_contextt *context)
    }
 }
 
+#define EC_PDICTL_DEVICE_EMULATION 0x0100      /* PDI control 0x0140/0x0141: bit 0 of 0x0141, device emulation */
+
+/* ETG.1000.6 6.4.1: a broadcast INIT without Ack resets complex slaves. A slave that still shows the Error Flag
+ * is acknowledged one by one; slaves with device emulation copy the Ack into the Error Flag, so they never get it. */
+static void ecx_ack_complex_slaves(ecx_contextt *context)
+{
+   uint16 slave, ADPh, pdictl, alstat;
+
+   for (slave = 1; slave <= *(context->slavecount); slave++)
+   {
+      ADPh = (uint16)(1 - slave);
+      pdictl = 0;
+      alstat = 0;
+      if ((ecx_APRD(context->port, ADPh, ECT_REG_PDICTL, sizeof(pdictl), &pdictl, EC_TIMEOUTRET3) <= 0) ||
+          (ecx_APRD(context->port, ADPh, ECT_REG_ALSTAT, sizeof(alstat), &alstat, EC_TIMEOUTRET3) <= 0))
+      {
+         continue;                                      /* a lost read means no Ack */
+      }
+      if (((etohs(pdictl) & EC_PDICTL_DEVICE_EMULATION) != 0) || ((etohs(alstat) & EC_STATE_ERROR) == 0))
+      {
+         continue;
+      }
+      (void)ecx_APWRw(context->port, ADPh, ECT_REG_ALCTL, htoes(EC_STATE_INIT | EC_STATE_ACK), EC_TIMEOUTRET3);
+   }
+}
+
 int ecx_detect_slaves(ecx_contextt *context)
 {
    uint8  b;
@@ -126,7 +155,7 @@ int ecx_detect_slaves(ecx_contextt *context)
     * setting for old netX100 slaves */
    b = 0x00;
    ecx_BWR(context->port, 0x0000, ECT_REG_DLALIAS, sizeof(b), &b, EC_TIMEOUTRET3);     /* Ignore Alias register */
-   b = EC_STATE_INIT | EC_STATE_ACK;
+   b = EC_STATE_INIT;
    ecx_BWR(context->port, 0x0000, ECT_REG_ALCTL, sizeof(b), &b, EC_TIMEOUTRET3);       /* Reset all slaves to Init */
    /* netX100 should now be happy */
    ecx_BWR(context->port, 0x0000, ECT_REG_ALCTL, sizeof(b), &b, EC_TIMEOUTRET3);       /* Reset all slaves to Init */
@@ -170,12 +199,13 @@ static void ecx_set_slaves_to_default(ecx_contextt *context)
    ecx_BWR(context->port, 0x0000, ECT_REG_DCTIMEFILT  , sizeof(w) , &w, EC_TIMEOUTRET3);     /* DC filt expr */
    b = 0x00;
    ecx_BWR(context->port, 0x0000, ECT_REG_DLALIAS     , sizeof(b) , &b, EC_TIMEOUTRET3);     /* Ignore Alias register */
-   b = EC_STATE_INIT | EC_STATE_ACK;
+   b = EC_STATE_INIT;
    ecx_BWR(context->port, 0x0000, ECT_REG_ALCTL       , sizeof(b) , &b, EC_TIMEOUTRET3);     /* Reset all slaves to Init */
    b = 2;
    ecx_BWR(context->port, 0x0000, ECT_REG_EEPCFG      , sizeof(b) , &b, EC_TIMEOUTRET3);     /* force Eeprom from PDI */
    b = 0;
    ecx_BWR(context->port, 0x0000, ECT_REG_EEPCFG      , sizeof(b) , &b, EC_TIMEOUTRET3);     /* set Eeprom to master */
+   ecx_ack_complex_slaves(context);
 }
 
 #ifdef EC_VER1
