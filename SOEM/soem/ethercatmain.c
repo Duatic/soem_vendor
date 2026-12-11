@@ -1,3 +1,28 @@
+/* Modified by Duatic AG, 2026-12-10: lock the error list (push, pop, is-error)
+ * with a static mutex. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: check config and EEPROM register accesses;
+ * bound mailbox and FMMU data. Licensed under the same terms as SOEM (GPL-2.0
+ * with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: bound the EEPROM cache; a chunk that
+ * crosses its end stores only the bytes that fit. Licensed under the same
+ * terms as SOEM (GPL-2.0 with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: repeat an unacknowledged mailbox write and
+ * check the SyncManager. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: do not toggle the repeat request after a
+ * consumed mailbox; check the mailbox counter after a repeat. Licensed under the same terms as
+ * SOEM (GPL-2.0 with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: tie the DC datagram to the first frame
+ * sent. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: do not cache an EEPROM chunk whose read
+ * failed. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: do not report INIT and PRE_OP as BOOT in
+ * ecx_readstate. Licensed under the same terms as SOEM (GPL-2.0 with eCos
+ * exception). */
+/* Modified by Duatic AG, 2026-12-10: fail on TX errors, bound the index stack,
+ * no repeated waits after a timeout. Licensed under the same terms as SOEM
+ * (GPL-2.0 with eCos exception). */
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -17,10 +42,13 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 #include "osal.h"
 #include "oshw.h"
 #include "ethercat.h"
 
+
+static boolean ecx_readeepromFP_ok(ecx_contextt *context, uint16 configadr, uint16 eeproma, int timeout, uint64 *data);
 
 /** delay in us for eeprom ready loop */
 #define EC_LOCALDELAY  200
@@ -146,6 +174,12 @@ void ec_free_adapters (ec_adaptert * adapter)
    oshw_free_adapters (adapter);
 }
 
+/* Protects the error list and the ecaterror flag; no function holding it
+ * calls another function that takes it. pthread is used directly because this
+ * copy is built for Linux only (see CMakeLists.txt); the one mutex is shared by
+ * all contexts. */
+static pthread_mutex_t elist_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 /** Pushes an error on the error list.
  *
  * @param[in] context        = context struct
@@ -153,6 +187,7 @@ void ec_free_adapters (ec_adaptert * adapter)
  */
 void ecx_pusherror(ecx_contextt *context, const ec_errort *Ec)
 {
+   pthread_mutex_lock(&elist_mutex);
    context->elist->Error[context->elist->head] = *Ec;
    context->elist->Error[context->elist->head].Signal = TRUE;
    context->elist->head++;
@@ -169,6 +204,7 @@ void ecx_pusherror(ecx_contextt *context, const ec_errort *Ec)
       context->elist->tail = 0;
    }
    *(context->ecaterror) = TRUE;
+   pthread_mutex_unlock(&elist_mutex);
 }
 
 /** Pops an error from the list.
@@ -179,7 +215,10 @@ void ecx_pusherror(ecx_contextt *context, const ec_errort *Ec)
  */
 boolean ecx_poperror(ecx_contextt *context, ec_errort *Ec)
 {
-   boolean notEmpty = (context->elist->head != context->elist->tail);
+   boolean notEmpty;
+
+   pthread_mutex_lock(&elist_mutex);
+   notEmpty = (context->elist->head != context->elist->tail);
 
    *Ec = context->elist->Error[context->elist->tail];
    context->elist->Error[context->elist->tail].Signal = FALSE;
@@ -195,6 +234,7 @@ boolean ecx_poperror(ecx_contextt *context, ec_errort *Ec)
    {
       *(context->ecaterror) = FALSE;
    }
+   pthread_mutex_unlock(&elist_mutex);
    return notEmpty;
 }
 
@@ -205,7 +245,12 @@ boolean ecx_poperror(ecx_contextt *context, ec_errort *Ec)
  */
 boolean ecx_iserror(ecx_contextt *context)
 {
-   return (context->elist->head != context->elist->tail);
+   boolean result;
+
+   pthread_mutex_lock(&elist_mutex);
+   result = (context->elist->head != context->elist->tail);
+   pthread_mutex_unlock(&elist_mutex);
+   return result;
 }
 
 /** Report packet error
@@ -337,7 +382,8 @@ uint8 ecx_siigetbyte(ecx_contextt *context, uint16 slave, uint16 address)
    uint64 edat64;
    uint32 edat32;
    uint16 mapw, mapb;
-   int lp,cnt;
+   int lp,n;
+   uint8 tmp[8];
    uint8 retval;
 
    retval = 0xff;
@@ -350,7 +396,7 @@ uint8 ecx_siigetbyte(ecx_contextt *context, uint16 slave, uint16 address)
    {
       mapw = address >> 5;
       mapb = address - (mapw << 5);
-      if (context->esimap[mapw] & (uint32)(1 << mapb))
+      if (context->esimap[mapw] & ((uint32)1 << mapb))
       {
          /* byte is already in buffer */
          retval = context->esibuf[address];
@@ -361,27 +407,35 @@ uint8 ecx_siigetbyte(ecx_contextt *context, uint16 slave, uint16 address)
          configadr = context->slavelist[slave].configadr;
          ecx_eeprom2master(context, slave); /* set eeprom control to master */
          eadr = address >> 1;
-         edat64 = ecx_readeepromFP (context, configadr, eadr, EC_TIMEOUTEEP);
+         if (!ecx_readeepromFP_ok(context, configadr, eadr, EC_TIMEOUTEEP, &edat64))
+         {
+            return retval;                    /* not read: leave it uncached, the next call tries again */
+         }
+         n = (context->slavelist[slave].eep_8byte) ? 8 : 4;
+         if (((int)(eadr << 1) + n) > (EC_MAXEEPBUF))
+         {
+            /* the chunk crosses the end of the cache: keep what fits */
+            n = (EC_MAXEEPBUF) - (int)(eadr << 1);
+         }
          /* 8 byte response */
          if (context->slavelist[slave].eep_8byte)
          {
-            put_unaligned64(edat64, &(context->esibuf[eadr << 1]));
-            cnt = 8;
+            put_unaligned64(edat64, tmp);
          }
          /* 4 byte response */
          else
          {
             edat32 = (uint32)edat64;
-            put_unaligned32(edat32, &(context->esibuf[eadr << 1]));
-            cnt = 4;
+            put_unaligned32(edat32, tmp);
          }
+         memcpy(&(context->esibuf[eadr << 1]), tmp, n);
          /* find bitmap location */
          mapw = eadr >> 4;
          mapb = (eadr << 1) - (mapw << 5);
-         for(lp = 0 ; lp < cnt ; lp++)
+         for(lp = 0 ; lp < n ; lp++)
          {
             /* set bitmap for each byte that is read */
-            context->esimap[mapw] |= (1 << mapb);
+            context->esimap[mapw] |= ((uint32)1 << mapb);
             mapb++;
             if (mapb > 31)
             {
@@ -756,7 +810,8 @@ int ecx_readstate(ecx_contextt *context)
    {
       case EC_STATE_INIT:
       case EC_STATE_PRE_OP:
-      case EC_STATE_BOOT:
+      /* no case EC_STATE_BOOT: INIT | PRE_OP is also 0x03; BOOT takes the
+       * per-slave path below */
       case EC_STATE_SAFE_OP:
       case EC_STATE_OPERATIONAL:
          allslavessamestate = TRUE;
@@ -969,6 +1024,7 @@ int ecx_mbxsend(ecx_contextt *context, uint16 slave,ec_mbxbuft *mbx, int timeout
 {
    uint16 mbxwo,mbxl,configadr;
    int wkc;
+   int attempt;
 
    wkc = 0;
    configadr = context->slavelist[slave].configadr;
@@ -978,8 +1034,25 @@ int ecx_mbxsend(ecx_contextt *context, uint16 slave,ec_mbxbuft *mbx, int timeout
       if (ecx_mbxempty(context, slave, timeout))
       {
          mbxwo = context->slavelist[slave].mbx_wo;
-         /* write slave in mailbox */
-         wkc = ecx_FPWR(context->port, configadr, mbxwo, mbxl, mbx, EC_TIMEOUTRET3);
+         /* write slave in mailbox; an unacknowledged write is repeated unchanged, with the same mailbox counter.
+          * If the first write did land and the slave already emptied the mailbox, the repeat delivers it a
+          * second time; the slave drops it by its unchanged counter (ETG.1000.4 Cnt). */
+         for (attempt = 0; (attempt < EC_DEFAULTRETRIES) && (wkc <= 0); attempt++)
+         {
+            wkc = ecx_FPWR(context->port, configadr, mbxwo, mbxl, mbx, EC_TIMEOUTRET3);
+         }
+         if (wkc <= 0)
+         {
+            /* The write may have landed with only its reply lost: a repeat is then refused by the full mailbox
+             * (WKC 0). We waited for the mailbox to be empty above, so a full one holds our data.
+             * ecx_FOEsend in ethercatfoe.c does the same check. */
+            uint8 sm0stat = 0;
+            if ((ecx_FPRD(context->port, configadr, ECT_REG_SM0STAT, sizeof(sm0stat), &sm0stat, EC_TIMEOUTRET) > 0) &&
+                ((sm0stat & 0x08) != 0))
+            {
+               wkc = 1;
+            }
+         }
       }
       else
       {
@@ -1008,6 +1081,9 @@ int ecx_mbxreceive(ecx_contextt *context, uint16 slave, ec_mbxbuft *mbx, int tim
    ec_mbxheadert *mbxh;
    ec_emcyt *EMp;
    ec_mbxerrort *MBXEp;
+   boolean consumed;
+   boolean after_repeat = FALSE;
+   uint8 cnt;
 
    configadr = context->slavelist[slave].configadr;
    mbxl = context->slavelist[slave].mbx_rl;
@@ -1016,91 +1092,104 @@ int ecx_mbxreceive(ecx_contextt *context, uint16 slave, ec_mbxbuft *mbx, int tim
       osal_timert timer;
 
       osal_timer_start(&timer, timeout);
-      wkc = 0;
-      do /* wait for read mailbox available */
+      do /* once per mailbox: again after one that was handled here */
       {
-         SMstat = 0;
-         wkc = ecx_FPRD(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
-         SMstat = etohs(SMstat);
-         if (((SMstat & 0x08) == 0) && (timeout > EC_LOCALDELAY))
+         consumed = FALSE;
+         wkc = 0;
+         do /* wait for read mailbox available */
          {
-            osal_usleep(EC_LOCALDELAY);
+            SMstat = 0;
+            wkc = ecx_FPRD(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
+            SMstat = etohs(SMstat);
+            if (((SMstat & 0x08) == 0) && (timeout > EC_LOCALDELAY))
+            {
+               osal_usleep(EC_LOCALDELAY);
+            }
          }
-      }
-      while (((wkc <= 0) || ((SMstat & 0x08) == 0)) && (osal_timer_is_expired(&timer) == FALSE));
+         while (((wkc <= 0) || ((SMstat & 0x08) == 0)) && (osal_timer_is_expired(&timer) == FALSE));
 
-      if ((wkc > 0) && ((SMstat & 0x08) > 0)) /* read mailbox available ? */
-      {
-         mbxro = context->slavelist[slave].mbx_ro;
-         mbxh = (ec_mbxheadert *)mbx;
-         do
+         if ((wkc > 0) && ((SMstat & 0x08) > 0)) /* read mailbox available ? */
          {
+            mbxro = context->slavelist[slave].mbx_ro;
+            mbxh = (ec_mbxheadert *)mbx;
             wkc = ecx_FPRD(context->port, configadr, mbxro, mbxl, mbx, EC_TIMEOUTRET); /* get mailbox */
-            if ((wkc > 0) && ((mbxh->mbxtype & 0x0f) == 0x00)) /* Mailbox error response? */
+            if (wkc > 0)
             {
-               MBXEp = (ec_mbxerrort *)mbx;
-               ecx_mbxerror(context, slave, etohs(MBXEp->Detail));
-               wkc = 0; /* prevent emergency to cascade up, it is already handled. */
-            }
-            else if ((wkc > 0) && ((mbxh->mbxtype & 0x0f) == ECT_MBXT_COE)) /* CoE response? */
-            {
-               EMp = (ec_emcyt *)mbx;
-               if ((etohs(EMp->CANOpen) >> 12) == 0x01) /* Emergency request? */
+               /* Cnt is 3 bits (ETG.1000.4 Table 29), bit 7 is reserved */
+               cnt = (uint8)((mbxh->mbxtype >> 4) & 0x07);
+               if (after_repeat && (cnt != 0) && (cnt == context->slavelist[slave].mbx_rcnt))
                {
-                  ecx_mbxemergencyerror(context, slave, etohs(EMp->ErrorCode), EMp->ErrorReg,
-                          EMp->bData, etohs(EMp->w1), etohs(EMp->w2));
-                  wkc = 0; /* prevent emergency to cascade up, it is already handled. */
+                  /* the repeat re-sent a mailbox we already have (ETG.1000.4 6.7.1 Fig. 35) */
+                  EC_PRINT("Slave %d: discarded repeated mailbox, Cnt %d\n", slave, cnt);
+                  wkc = 0;
+                  consumed = TRUE;
                }
-            }
-            else if ((wkc > 0) && ((mbxh->mbxtype & 0x0f) == ECT_MBXT_EOE)) /* EoE response? */
-            {
-               ec_EOEt * eoembx = (ec_EOEt *)mbx;
-               uint16 frameinfo1 = etohs(eoembx->frameinfo1);
-               /* All non fragment data frame types are expected to be handled by
-               * slave send/receive API if the EoE hook is set
-               */
-               if (EOE_HDR_FRAME_TYPE_GET(frameinfo1) == EOE_FRAG_DATA)
+               else
                {
-                  if (context->EOEhook)
+                  context->slavelist[slave].mbx_rcnt = cnt;
+                  if ((mbxh->mbxtype & 0x0f) == 0x00) /* Mailbox error response? */
                   {
-                     if (context->EOEhook(context, slave, eoembx) > 0)
+                     MBXEp = (ec_mbxerrort *)mbx;
+                     ecx_mbxerror(context, slave, etohs(MBXEp->Detail));
+                     wkc = 0; /* prevent emergency to cascade up, it is already handled. */
+                     consumed = TRUE;
+                  }
+                  else if ((mbxh->mbxtype & 0x0f) == ECT_MBXT_COE) /* CoE response? */
+                  {
+                     EMp = (ec_emcyt *)mbx;
+                     if ((etohs(EMp->CANOpen) >> 12) == 0x01) /* Emergency request? */
                      {
-                        /* Fragment handled by EoE hook */
-                        wkc = 0;
+                        ecx_mbxemergencyerror(context, slave, etohs(EMp->ErrorCode), EMp->ErrorReg,
+                                EMp->bData, etohs(EMp->w1), etohs(EMp->w2));
+                        wkc = 0; /* prevent emergency to cascade up, it is already handled. */
+                        consumed = TRUE;
+                     }
+                  }
+                  else if ((mbxh->mbxtype & 0x0f) == ECT_MBXT_EOE) /* EoE response? */
+                  {
+                     ec_EOEt * eoembx = (ec_EOEt *)mbx;
+                     uint16 frameinfo1 = etohs(eoembx->frameinfo1);
+                     /* All non fragment data frame types are expected to be handled by
+                     * slave send/receive API if the EoE hook is set
+                     */
+                     if (EOE_HDR_FRAME_TYPE_GET(frameinfo1) == EOE_FRAG_DATA)
+                     {
+                        if (context->EOEhook)
+                        {
+                           if (context->EOEhook(context, slave, eoembx) > 0)
+                           {
+                              /* Fragment handled by EoE hook */
+                              wkc = 0;
+                              consumed = TRUE;
+                           }
+                        }
                      }
                   }
                }
+               after_repeat = FALSE;
             }
             else
             {
-               if (wkc <= 0) /* read mailbox lost */
+               /* read mailbox lost */
+               SMstat ^= 0x0200; /* toggle repeat request */
+               SMstat = htoes(SMstat);
+               wkc2 = ecx_FPWR(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
+               SMstat = etohs(SMstat);
+               do /* wait for toggle ack */
                {
-                  SMstat ^= 0x0200; /* toggle repeat request */
-                  SMstat = htoes(SMstat);
-                  wkc2 = ecx_FPWR(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
-                  SMstat = etohs(SMstat);
-                  do /* wait for toggle ack */
-                  {
-                     wkc2 = ecx_FPRD(context->port, configadr, ECT_REG_SM1CONTR, sizeof(SMcontr), &SMcontr, EC_TIMEOUTRET);
-                   } while (((wkc2 <= 0) || ((SMcontr & 0x02) != (HI_BYTE(SMstat) & 0x02))) && (osal_timer_is_expired(&timer) == FALSE));
-                  do /* wait for read mailbox available */
-                  {
-                     wkc2 = ecx_FPRD(context->port, configadr, ECT_REG_SM1STAT, sizeof(SMstat), &SMstat, EC_TIMEOUTRET);
-                     SMstat = etohs(SMstat);
-                     if (((SMstat & 0x08) == 0) && (timeout > EC_LOCALDELAY))
-                     {
-                        osal_usleep(EC_LOCALDELAY);
-                     }
-                  } while (((wkc2 <= 0) || ((SMstat & 0x08) == 0)) && (osal_timer_is_expired(&timer) == FALSE));
-               }
+                  wkc2 = ecx_FPRD(context->port, configadr, ECT_REG_SM1CONTR, sizeof(SMcontr), &SMcontr, EC_TIMEOUTRET);
+               } while (((wkc2 <= 0) || ((SMcontr & 0x02) != (HI_BYTE(SMstat) & 0x02))) && (osal_timer_is_expired(&timer) == FALSE));
+               /* the top of the loop waits for the read mailbox to be available */
+               after_repeat = TRUE;
+               consumed = TRUE;
             }
-         } while ((wkc <= 0) && (osal_timer_is_expired(&timer) == FALSE)); /* if WKC<=0 repeat */
-      }
-      else /* no read mailbox available */
-      {
-         if (wkc > 0)
+         }
+         else if (wkc > 0) /* no read mailbox available */
+         {
             wkc = EC_TIMEOUT;
+         }
       }
+      while (consumed && (osal_timer_is_expired(&timer) == FALSE));
    }
 
    return wkc;
@@ -1208,7 +1297,10 @@ int ecx_eeprom2master(ecx_contextt *context, uint16 slave)
          wkc = ecx_FPWR(context->port, configadr, ECT_REG_EEPCFG, sizeof(eepctl), &eepctl , EC_TIMEOUTRET); /* set Eeprom to master */
       }
       while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
-      context->slavelist[slave].eep_pdi = 0;
+      if (wkc > 0)
+      {
+         context->slavelist[slave].eep_pdi = 0;
+      }
    }
 
    return wkc;
@@ -1234,7 +1326,10 @@ int ecx_eeprom2pdi(ecx_contextt *context, uint16 slave)
          wkc = ecx_FPWR(context->port, configadr, ECT_REG_EEPCFG, sizeof(eepctl), &eepctl , EC_TIMEOUTRET); /* set Eeprom to PDI */
       }
       while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
-      context->slavelist[slave].eep_pdi = 1;
+      if (wkc > 0)
+      {
+         context->slavelist[slave].eep_pdi = 1;
+      }
    }
 
    return wkc;
@@ -1426,7 +1521,7 @@ uint16 ecx_eeprom_waitnotbusyFP(ecx_contextt *context, uint16 configadr,uint16 *
       *estat = etohs(*estat);
    }
    while (((wkc <= 0) || ((*estat & EC_ESTAT_BUSY) > 0)) && (osal_timer_is_expired(&timer) == FALSE)); /* wait for eeprom ready */
-   if ((*estat & EC_ESTAT_BUSY) == 0)
+   if ((wkc > 0) && ((*estat & EC_ESTAT_BUSY) == 0))
    {
       retval = 1;
    }
@@ -1443,11 +1538,30 @@ uint16 ecx_eeprom_waitnotbusyFP(ecx_contextt *context, uint16 configadr,uint16 *
  */
 uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma, int timeout)
 {
+   uint64 edat64;
+
+   (void)ecx_readeepromFP_ok(context, configadr, eeproma, timeout, &edat64);
+   return edat64;
+}
+
+/** Read EEPROM from slave bypassing cache, FPWR method, and report whether the
+ * data is valid.
+ * @param[in]  context    = context struct
+ * @param[in]  configadr  = configured address of slave
+ * @param[in]  eeproma    = (WORD) Address in the EEPROM
+ * @param[in]  timeout    = Timeout in us.
+ * @param[out] data       = EEPROM data 64bit or 32bit, 0 if not valid
+ * @return TRUE if the data was read, FALSE if the EEPROM stayed busy, kept
+ *         answering NACK or an access was lost
+ */
+static boolean ecx_readeepromFP_ok(ecx_contextt *context, uint16 configadr, uint16 eeproma, int timeout, uint64 *data)
+{
    uint16 estat;
    uint32 edat32;
    uint64 edat64;
    ec_eepromt ed;
    int wkc, cnt, nackcnt = 0;
+   boolean ok = FALSE;
 
    edat64 = 0;
    edat32 = 0;
@@ -1470,7 +1584,7 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
             wkc=ecx_FPWR(context->port, configadr, ECT_REG_EEPCTL, sizeof(ed), &ed, EC_TIMEOUTRET);
          }
          while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
-         if (wkc)
+         if (wkc > 0)
          {
             osal_usleep(EC_LOCALDELAY);
             estat = 0x0000;
@@ -1492,6 +1606,11 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
                         wkc=ecx_FPRD(context->port, configadr, ECT_REG_EEPDAT, sizeof(edat64), &edat64, EC_TIMEOUTRET);
                      }
                      while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
+                     if (wkc <= 0)
+                     {
+                        edat64 = 0; /* lost data read is not valid data */
+                     }
+                     ok = (wkc > 0);
                   }
                   else
                   {
@@ -1501,7 +1620,8 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
                         wkc=ecx_FPRD(context->port, configadr, ECT_REG_EEPDAT, sizeof(edat32), &edat32, EC_TIMEOUTRET);
                      }
                      while ((wkc <= 0) && (cnt++ < EC_DEFAULTRETRIES));
-                     edat64=(uint64)edat32;
+                     edat64 = (wkc > 0) ? (uint64)edat32 : 0;
+                     ok = (wkc > 0);
                   }
                }
             }
@@ -1510,7 +1630,8 @@ uint64 ecx_readeepromFP(ecx_contextt *context, uint16 configadr, uint16 eeproma,
       while ((nackcnt > 0) && (nackcnt < 3));
    }
 
-   return edat64;
+   *data = edat64;
+   return ok;
 }
 
 /** Write EEPROM to slave bypassing cache. FPWR method.
@@ -1754,6 +1875,10 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   sublength = context->grouplist[group].IOsegment[currentsegment++];
                }
                /* get new index */
+               if (context->idxstack->pushed >= EC_MAXBUF)
+               {
+                  return 0;                               /* no room to remember another frame */
+               }
                idx = ecx_getindex(context->port);
                w1 = LO_WORD(LogAdr);
                w2 = HI_WORD(LogAdr);
@@ -1768,7 +1893,11 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   first = FALSE;
                }
                /* send frame */
-               ecx_outframe_red(context->port, idx);
+               if (ecx_outframe_red(context->port, idx) <= 0)
+               {
+                  ecx_setbufstat(context->port, idx, EC_BUF_EMPTY);   /* the frame never left: nobody waits for it */
+                  return 0;
+               }
                /* push index and data pointer on stack */
                ecx_pushindex(context, idx, data, sublength);
                length -= sublength;
@@ -1792,6 +1921,10 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   sublength = length;
                }
                /* get new index */
+               if (context->idxstack->pushed >= EC_MAXBUF)
+               {
+                  return 0;                               /* no room to remember another frame */
+               }
                idx = ecx_getindex(context->port);
                w1 = LO_WORD(LogAdr);
                w2 = HI_WORD(LogAdr);
@@ -1806,7 +1939,11 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   first = FALSE;
                }
                /* send frame */
-               ecx_outframe_red(context->port, idx);
+               if (ecx_outframe_red(context->port, idx) <= 0)
+               {
+                  ecx_setbufstat(context->port, idx, EC_BUF_EMPTY);   /* the frame never left: nobody waits for it */
+                  return 0;
+               }
                /* push index and data pointer on stack */
                ecx_pushindex(context, idx, data, sublength);
                length -= sublength;
@@ -1833,6 +1970,10 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
          {
             sublength = context->grouplist[group].IOsegment[currentsegment++];
             /* get new index */
+            if (context->idxstack->pushed >= EC_MAXBUF)
+            {
+               return 0;                               /* no room to remember another frame */
+            }
             idx = ecx_getindex(context->port);
             w1 = LO_WORD(LogAdr);
             w2 = HI_WORD(LogAdr);
@@ -1847,7 +1988,11 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                first = FALSE;
             }
             /* send frame */
-            ecx_outframe_red(context->port, idx);
+            if (ecx_outframe_red(context->port, idx) <= 0)
+            {
+               ecx_setbufstat(context->port, idx, EC_BUF_EMPTY);   /* the frame never left: nobody waits for it */
+               return 0;
+            }
             /* push index and data pointer on stack.
              * the iomapinputoffset compensate for where the inputs are stored 
              * in the IOmap if we use an overlapping IOmap. If a regular IOmap
@@ -1927,6 +2072,10 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
    {
       idx = context->idxstack->idx[pos];
       wkc2 = ecx_waitinframe(context->port, context->idxstack->idx[pos], timeout);
+      if (wkc2 <= EC_NOFRAME)
+      {
+         timeout = 0;      /* the first frame timed out: the rest were sent back to back, so they are already there or lost */
+      }
       /* check if there is input data in frame */
       if (wkc2 > EC_NOFRAME)
       {
@@ -1968,6 +2117,9 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
             valid_wkc = 1;
          }
       }
+      /* The DC datagram rides in the first frame sent. Whether that frame
+       * arrived or not, no later frame may be parsed as if it carried it. */
+      first = FALSE;
       /* release buffer */
       ecx_setbufstat(context->port, idx, EC_BUF_EMPTY);
       /* get next index */

@@ -1,3 +1,10 @@
+/* Modified by Duatic AG, 2026-12-10: bound the OD list parsing and reject
+ * short OD list/description frames. Licensed under the same terms as SOEM
+ * (GPL-2.0 with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: end segmented SDO transfers on errors
+ * and bound the copies. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
+
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -124,12 +131,15 @@ int ecx_SDOread(ecx_contextt *context, uint16 slave, uint16 index, uint8 subinde
    uint16 bytesize, Framedatasize;
    int wkc;
    int32 SDOlen;
+   int bufsize;
+   int seglen;
    uint8 *bp;
    uint8 *hp;
    ec_mbxbuft MbxIn, MbxOut;
    uint8 cnt, toggle;
    boolean NotLast;
 
+   bufsize = *psize;
    ec_clearmbx(&MbxIn);
    /* Empty slave out mailbox if something is in. Timeout set to 0 */
    wkc = ecx_mbxreceive(context, slave, (ec_mbxbuft *)&MbxIn, 0);
@@ -172,7 +182,8 @@ int ecx_SDOread(ecx_contextt *context, uint16 slave, uint16 index, uint8 subinde
          /* slave response should be CoE, SDO response and the correct index */
          if (((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
              ((etohs(aSDOp->CANOpen) >> 12) == ECT_COES_SDORES) &&
-              (aSDOp->Index == SDOp->Index))
+              (aSDOp->Index == SDOp->Index) &&
+              (aSDOp->SubIndex == SDOp->SubIndex))
          {
             if ((aSDOp->Command & 0x02) > 0)
             {
@@ -193,102 +204,129 @@ int ecx_SDOread(ecx_contextt *context, uint16 slave, uint16 index, uint8 subinde
             }
             else
             { /* normal frame response */
-               SDOlen = etohl(aSDOp->ldata[0]);
-               /* Does parameter fit in parameter buffer ? */
-               if (SDOlen <= *psize)
+               if ((etohs(aSDOp->MbxHeader.length) < 10) ||
+                   ((int)etohs(aSDOp->MbxHeader.length) > ((int)context->slavelist[slave].mbx_rl - 6)))
                {
-                  bp = p;
-                  hp = p;
-                  /* calculate mailbox transfer size */
-                  Framedatasize = (etohs(aSDOp->MbxHeader.length) - 10);
-                  if (Framedatasize < SDOlen) /* transfer in segments? */
-                  {
-                     /* copy parameter data in parameter buffer */
-                     memcpy(hp, &aSDOp->ldata[1], Framedatasize);
-                     /* increment buffer pointer */
-                     hp += Framedatasize;
-                     *psize = Framedatasize;
-                     NotLast = TRUE;
-                     toggle= 0x00;
-                     while (NotLast) /* segmented transfer */
-                     {
-                        SDOp = (ec_SDOt *)&MbxOut;
-                        SDOp->MbxHeader.length = htoes(0x000a);
-                        SDOp->MbxHeader.address = htoes(0x0000);
-                        SDOp->MbxHeader.priority = 0x00;
-                        cnt = ec_nextmbxcnt(context->slavelist[slave].mbx_cnt);
-                        context->slavelist[slave].mbx_cnt = cnt;
-                        SDOp->MbxHeader.mbxtype = ECT_MBXT_COE + (cnt << 4); /* CoE */
-                        SDOp->CANOpen = htoes(0x000 + (ECT_COES_SDOREQ << 12)); /* number 9bits service upper 4 bits (SDO request) */
-                        SDOp->Command = ECT_SDO_SEG_UP_REQ + toggle; /* segment upload request */
-                        SDOp->Index = htoes(index);
-                        SDOp->SubIndex = subindex;
-                        SDOp->ldata[0] = 0;
-                        /* send segmented upload request to slave */
-                        wkc = ecx_mbxsend(context, slave, (ec_mbxbuft *)&MbxOut, EC_TIMEOUTTXM);
-                        /* is mailbox transferred to slave ? */
-                        if (wkc > 0)
-                        {
-                           ec_clearmbx(&MbxIn);
-                           /* read slave response */
-                           wkc = ecx_mbxreceive(context, slave, (ec_mbxbuft *)&MbxIn, timeout);
-                           /* has slave responded ? */
-                           if (wkc > 0)
-                           {
-                              /* slave response should be CoE, SDO response */
-                              if ((((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
-                                   ((etohs(aSDOp->CANOpen) >> 12) == ECT_COES_SDORES) &&
-                                   ((aSDOp->Command & 0xe0) == 0x00)))
-                                        {
-                                 /* calculate mailbox transfer size */
-                                 Framedatasize = etohs(aSDOp->MbxHeader.length) - 3;
-                                 if ((aSDOp->Command & 0x01) > 0)
-                                 { /* last segment */
-                                    NotLast = FALSE;
-                                    if (Framedatasize == 7)
-                                       /* subtract unused bytes from frame */
-                                       Framedatasize = Framedatasize - ((aSDOp->Command & 0x0e) >> 1);
-                                    /* copy to parameter buffer */
-                                    memcpy(hp, &(aSDOp->Index), Framedatasize);
-                                 }
-                                 else /* segments follow */
-                                 {
-                                    /* copy to parameter buffer */
-                                    memcpy(hp, &(aSDOp->Index), Framedatasize);
-                                    /* increment buffer pointer */
-                                    hp += Framedatasize;
-                                 }
-                                 /* update parameter size */
-                                 *psize += Framedatasize;
-                              }
-                              /* unexpected frame returned from slave */
-                              else
-                              {
-                                 NotLast = FALSE;
-                                 if ((aSDOp->Command) == ECT_SDO_ABORT) /* SDO abort frame received */
-                                    ecx_SDOerror(context, slave, index, subindex, etohl(aSDOp->ldata[0]));
-                                 else
-                                    ecx_packeterror(context, slave, index, subindex, 1); /* Unexpected frame returned */
-                                 wkc = 0;
-                              }
-                           }
-                        }
-                        toggle = toggle ^ 0x10; /* toggle bit for segment request */
-                     }
-                  }
-                  /* non segmented transfer */
-                  else
-                  {
-                     /* copy to parameter buffer */
-                     memcpy(bp, &aSDOp->ldata[1], SDOlen);
-                     *psize = SDOlen;
-                  }
+                  /* too short, or longer than the mailbox it came from */
+                  wkc = 0;
+                  ecx_packeterror(context, slave, index, subindex, 1); /* Unexpected frame returned */
                }
-               /* parameter buffer too small */
                else
                {
-                  wkc = 0;
-                  ecx_packeterror(context, slave, index, subindex, 3); /*  data container too small for type */
+                  SDOlen = etohl(aSDOp->ldata[0]);
+                  /* Does parameter fit in parameter buffer ? */
+                  if ((SDOlen >= 0) && (SDOlen <= *psize))
+                  {
+                     bp = p;
+                     hp = p;
+                     /* calculate mailbox transfer size */
+                     Framedatasize = (etohs(aSDOp->MbxHeader.length) - 10);
+                     if (Framedatasize < SDOlen) /* transfer in segments? */
+                     {
+                        /* copy parameter data in parameter buffer */
+                        memcpy(hp, &aSDOp->ldata[1], Framedatasize);
+                        /* increment buffer pointer */
+                        hp += Framedatasize;
+                        *psize = Framedatasize;
+                        NotLast = TRUE;
+                        toggle= 0x00;
+                        while (NotLast) /* segmented transfer */
+                        {
+                           SDOp = (ec_SDOt *)&MbxOut;
+                           SDOp->MbxHeader.length = htoes(0x000a);
+                           SDOp->MbxHeader.address = htoes(0x0000);
+                           SDOp->MbxHeader.priority = 0x00;
+                           cnt = ec_nextmbxcnt(context->slavelist[slave].mbx_cnt);
+                           context->slavelist[slave].mbx_cnt = cnt;
+                           SDOp->MbxHeader.mbxtype = ECT_MBXT_COE + (cnt << 4); /* CoE */
+                           SDOp->CANOpen = htoes(0x000 + (ECT_COES_SDOREQ << 12)); /* number 9bits service upper 4 bits (SDO request) */
+                           SDOp->Command = ECT_SDO_SEG_UP_REQ + toggle; /* segment upload request */
+                           SDOp->Index = htoes(index);
+                           SDOp->SubIndex = subindex;
+                           SDOp->ldata[0] = 0;
+                           /* send segmented upload request to slave */
+                           wkc = ecx_mbxsend(context, slave, (ec_mbxbuft *)&MbxOut, EC_TIMEOUTTXM);
+                           /* is mailbox transferred to slave ? */
+                           if (wkc > 0)
+                           {
+                              ec_clearmbx(&MbxIn);
+                              /* read slave response */
+                              wkc = ecx_mbxreceive(context, slave, (ec_mbxbuft *)&MbxIn, timeout);
+                              /* has slave responded ? */
+                              if (wkc > 0)
+                              {
+                                 /* slave response should be CoE, SDO response */
+                                 if ((((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
+                                      ((etohs(aSDOp->CANOpen) >> 12) == ECT_COES_SDORES) &&
+                                      ((aSDOp->Command & 0xe0) == 0x00)))
+                                           {
+                                    /* calculate mailbox transfer size */
+                                    seglen = (int)etohs(aSDOp->MbxHeader.length) - 3;
+                                    if (((aSDOp->Command & 0x01) > 0) && (seglen == 7))
+                                    {
+                                       /* last segment: subtract unused bytes from frame */
+                                       seglen = seglen - ((aSDOp->Command & 0x0e) >> 1);
+                                    }
+                                    if ((seglen < 0) || (seglen > ((int)context->slavelist[slave].mbx_rl - 9)) ||
+                                        ((int)*psize + seglen > bufsize))
+                                    {
+                                       ecx_packeterror(context, slave, index, subindex, 3); /* data container too small for type */
+                                       NotLast = FALSE;
+                                       wkc = 0;
+                                    }
+                                    else
+                                    {
+                                       Framedatasize = (uint16)seglen;
+                                       if ((aSDOp->Command & 0x01) > 0)
+                                       { /* last segment */
+                                          NotLast = FALSE;
+                                          /* copy to parameter buffer */
+                                          memcpy(hp, &(aSDOp->Index), Framedatasize);
+                                       }
+                                       else /* segments follow */
+                                       {
+                                          /* copy to parameter buffer */
+                                          memcpy(hp, &(aSDOp->Index), Framedatasize);
+                                          /* increment buffer pointer */
+                                          hp += Framedatasize;
+                                       }
+                                       /* update parameter size */
+                                       *psize += Framedatasize;
+                                    }
+                                 }
+                                 /* unexpected frame returned from slave */
+                                 else
+                                 {
+                                    NotLast = FALSE;
+                                    if ((aSDOp->Command) == ECT_SDO_ABORT) /* SDO abort frame received */
+                                       ecx_SDOerror(context, slave, index, subindex, etohl(aSDOp->ldata[0]));
+                                    else
+                                       ecx_packeterror(context, slave, index, subindex, 1); /* Unexpected frame returned */
+                                    wkc = 0;
+                                 }
+                              }
+                           }
+                           if (wkc <= 0)
+                           {
+                              NotLast = FALSE;
+                           }
+                           toggle = toggle ^ 0x10; /* toggle bit for segment request */
+                        }
+                     }
+                     /* non segmented transfer */
+                     else
+                     {
+                        /* copy to parameter buffer */
+                        memcpy(bp, &aSDOp->ldata[1], SDOlen);
+                        *psize = SDOlen;
+                     }
+                  }
+                  /* parameter buffer too small */
+                  else
+                  {
+                     wkc = 0;
+                     ecx_packeterror(context, slave, index, subindex, 3); /*  data container too small for type */
+                  }
                }
             }
          }
@@ -334,7 +372,7 @@ int ecx_SDOwrite(ecx_contextt *context, uint16 Slave, uint16 Index, uint8 SubInd
    int wkc, maxdata;
    ec_mbxbuft MbxIn, MbxOut;
    uint8 cnt, toggle;
-   uint16 framedatasize;
+   int framedatasize;
    boolean  NotLast;
    uint8 *hp;
 
@@ -397,6 +435,12 @@ int ecx_SDOwrite(ecx_contextt *context, uint16 Slave, uint16 Index, uint8 SubInd
    }
    else
    {
+      if (maxdata < 0)
+      {
+         /* mailbox too small for a segmented transfer */
+         ecx_packeterror(context, Slave, Index, SubIndex, 3);
+         return 0;
+      }
       framedatasize = psize;
       NotLast = FALSE;
       if (framedatasize > maxdata)
@@ -404,7 +448,7 @@ int ecx_SDOwrite(ecx_contextt *context, uint16 Slave, uint16 Index, uint8 SubInd
          framedatasize = maxdata;  /*  segmented transfer needed  */
          NotLast = TRUE;
       }
-      SDOp->MbxHeader.length = htoes(0x0a + framedatasize);
+      SDOp->MbxHeader.length = htoes((uint16)(0x0a + framedatasize));
       SDOp->MbxHeader.address = htoes(0x0000);
       SDOp->MbxHeader.priority = 0x00;
       /* get new mailbox counter, used for session handle */
@@ -470,7 +514,7 @@ int ecx_SDOwrite(ecx_contextt *context, uint16 Slave, uint16 Index, uint8 SubInd
                   }
                   else
                   {
-                     SDOp->MbxHeader.length = htoes(framedatasize + 3); /* data + 2 CoE + 1 SDO */
+                     SDOp->MbxHeader.length = htoes((uint16)(framedatasize + 3)); /* data + 2 CoE + 1 SDO */
                   }
                   SDOp->MbxHeader.address = htoes(0x0000);
                   SDOp->MbxHeader.priority = 0x00;
@@ -514,6 +558,10 @@ int ecx_SDOwrite(ecx_contextt *context, uint16 Slave, uint16 Index, uint8 SubInd
                            NotLast = FALSE;
                         }
                      }
+                  }
+                  if (wkc <= 0)
+                  {
+                     NotLast = FALSE;
                   }
                   toggle = toggle ^ 0x10; /* toggle bit for segment request */
                }
@@ -1001,6 +1049,7 @@ int ecx_readODlist(ecx_contextt *context, uint16 Slave, ec_ODlistt *pODlist)
    ec_mbxbuft MbxIn, MbxOut;
    int wkc;
    uint16 x, n, i, sp, offset;
+   int entries;
    boolean stop;
    uint8 cnt;
    boolean First;
@@ -1047,20 +1096,30 @@ int ecx_readODlist(ecx_contextt *context, uint16 Slave, ec_ODlistt *pODlist)
             if (((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
                 ((aSDOp->Opcode & 0x7f) == ECT_GET_ODLIST_RES))
             {
-               if (First)
+               /* reject a frame too short to hold the info header */
+               if ((int)etohs(aSDOp->MbxHeader.length) < (6 + (First ? 2 : 0)))
                {
-                  /* extract number of indexes from mailbox data size */
-                  n = (etohs(aSDOp->MbxHeader.length) - (6 + 2)) / 2;
+                  ecx_packeterror(context, Slave, 0, 0, 1); /* Unexpected frame returned */
+                  wkc = 0;
+                  break;
                }
-               else
+               /* extract number of indexes from mailbox data size */
+               entries = ((int)etohs(aSDOp->MbxHeader.length) - (First ? 8 : 6)) / 2;
+               /* the words start at byte 12 of the mailbox buffer (entries at
+                * wdata[offset]): never read past the slave's mailbox */
+               if (entries > (((int)context->slavelist[Slave].mbx_rl - 12 - (2 * (int)offset)) / 2))
                {
-                  /* extract number of indexes from mailbox data size */
-                  n = (etohs(aSDOp->MbxHeader.length) - 6) / 2;
+                  entries = ((int)context->slavelist[Slave].mbx_rl - 12 - (2 * (int)offset)) / 2;
                }
+               if (entries < 0)
+               {
+                  entries = 0;
+               }
+               n = (uint16)entries;
                /* check if indexes fit in buffer structure */
                if ((sp + n) > EC_MAXODLIST)
                {
-                  n = EC_MAXODLIST + 1 - sp;
+                  n = EC_MAXODLIST - sp;
                   ecx_SDOinfoerror(context, Slave, 0, 0, 0xf000000); /* Too many entries for master buffer */
                   stop = TRUE;
                }
@@ -1119,6 +1178,7 @@ int ecx_readODdescription(ecx_contextt *context, uint16 Item, ec_ODlistt *pODlis
    ec_SDOservicet *SDOp, *aSDOp;
    int wkc;
    uint16  n, Slave;
+   int len;
    ec_mbxbuft MbxIn, MbxOut;
    uint8 cnt;
 
@@ -1159,17 +1219,27 @@ int ecx_readODdescription(ecx_contextt *context, uint16 Item, ec_ODlistt *pODlis
          if (((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
              ((aSDOp->Opcode & 0x7f) == ECT_GET_OD_RES))
          {
-            n = (etohs(aSDOp->MbxHeader.length) - 12); /* length of string(name of object) */
-            if (n > EC_MAXNAME)
+            len = (int)etohs(aSDOp->MbxHeader.length) - 12; /* length of string(name of object) */
+            if (len < 0)
             {
-               n = EC_MAXNAME; /* max chars */
+               /* frame too short to hold the object description header */
+               ecx_packeterror(context, Slave, pODlist->Index[Item], 0, 1); /* Unexpected frame returned */
+               wkc = 0;
             }
-            pODlist->DataType[Item] = etohs(aSDOp->wdata[1]);
-            pODlist->ObjectCode[Item] = aSDOp->bdata[5];
-            pODlist->MaxSub[Item] = aSDOp->bdata[4];
+            else
+            {
+               if (len > EC_MAXNAME)
+               {
+                  len = EC_MAXNAME; /* max chars */
+               }
+               n = (uint16)len;
+               pODlist->DataType[Item] = etohs(aSDOp->wdata[1]);
+               pODlist->ObjectCode[Item] = aSDOp->bdata[5];
+               pODlist->MaxSub[Item] = aSDOp->bdata[4];
 
-            strncpy(pODlist->Name[Item] , (char *)&aSDOp->bdata[6], n);
-            pODlist->Name[Item][n] = 0x00; /* String terminator */
+               strncpy(pODlist->Name[Item] , (char *)&aSDOp->bdata[6], n);
+               pODlist->Name[Item][n] = 0x00; /* String terminator */
+            }
          }
          /* got unexpected response from slave */
          else

@@ -1,5 +1,15 @@
 /* Modified by Duatic AG, 2026-12-07: match replies to their request and tag
  * index reuse. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: never sleep holding rx_mutex; change
+ * buffer state under it. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: ecx_setupnic checks the interface name
+ * length and the socket, ioctl and setsockopt results and closes the socket on
+ * failure. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
@@ -46,6 +56,7 @@
 #include <string.h>
 #include <netpacket/packet.h>
 #include <pthread.h>
+#include <poll.h>
 
 #include "oshw.h"
 #include "osal.h"
@@ -114,6 +125,12 @@ int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
    int *psock;
    pthread_mutexattr_t mutexattr;
 
+   /* ifr_name holds IFNAMSIZ bytes including the terminator; check before anything is initialised */
+   if (strlen(ifname) >= IFNAMSIZ)
+   {
+      return 0;
+   }
+
    rval = 0;
    if (secondary)
    {
@@ -161,29 +178,51 @@ int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
    }
    /* we use RAW packet socket, with packet type ETH_P_ECAT */
    *psock = socket(PF_PACKET, SOCK_RAW, htons(ETH_P_ECAT));
+   if (*psock < 0)
+   {
+      return 0;
+   }
 
    timeout.tv_sec =  0;
    timeout.tv_usec = 1;
    r = setsockopt(*psock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-   r = setsockopt(*psock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+   if (r == 0)
+   {
+      r = setsockopt(*psock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+   }
    i = 1;
-   r = setsockopt(*psock, SOL_SOCKET, SO_DONTROUTE, &i, sizeof(i));
+   (void)setsockopt(*psock, SOL_SOCKET, SO_DONTROUTE, &i, sizeof(i));
    /* connect socket to NIC by name */
+   memset(&ifr, 0, sizeof(ifr));
    strcpy(ifr.ifr_name, ifname);
-   r = ioctl(*psock, SIOCGIFINDEX, &ifr);
+   if (r == 0)
+   {
+      r = ioctl(*psock, SIOCGIFINDEX, &ifr);
+   }
    ifindex = ifr.ifr_ifindex;
-   strcpy(ifr.ifr_name, ifname);
-   ifr.ifr_flags = 0;
-   /* reset flags of NIC interface */
-   r = ioctl(*psock, SIOCGIFFLAGS, &ifr);
-   /* set flags of NIC interface, here promiscuous and broadcast */
-   ifr.ifr_flags = ifr.ifr_flags | IFF_PROMISC | IFF_BROADCAST;
-   r = ioctl(*psock, SIOCSIFFLAGS, &ifr);
-   /* bind socket to protocol, in this case RAW EtherCAT */
-   sll.sll_family = AF_PACKET;
-   sll.sll_ifindex = ifindex;
-   sll.sll_protocol = htons(ETH_P_ECAT);
-   r = bind(*psock, (struct sockaddr *)&sll, sizeof(sll));
+   if (r == 0)
+   {
+      /* reset flags of NIC interface */
+      ifr.ifr_flags = 0;
+      if (ioctl(*psock, SIOCGIFFLAGS, &ifr) == 0)
+      {
+         /* set flags of NIC interface, here promiscuous and broadcast */
+         ifr.ifr_flags = ifr.ifr_flags | IFF_PROMISC | IFF_BROADCAST;
+         (void)ioctl(*psock, SIOCSIFFLAGS, &ifr);
+      }
+      /* bind socket to protocol, in this case RAW EtherCAT */
+      memset(&sll, 0, sizeof(sll));
+      sll.sll_family = AF_PACKET;
+      sll.sll_ifindex = ifindex;
+      sll.sll_protocol = htons(ETH_P_ECAT);
+      r = bind(*psock, (struct sockaddr *)&sll, sizeof(sll));
+   }
+   if (r != 0)
+   {
+      close(*psock);
+      *psock = -1;
+      return 0;
+   }
    /* setup ethernet headers in tx buffers so we don't have to repeat it */
    for (i = 0; i < EC_MAXBUF; i++)
    {
@@ -268,16 +307,21 @@ int ecx_getindex(ecx_portt *port)
    return idx;
 }
 
-/** Set rx buffer status.
+/** Set rx buffer status. Taking rx_mutex orders the change against a receive
+ * in ecx_inframe_flags, which stores frames for other indexes. ecx_getindex
+ * (under getindex_mutex) and ecx_outframe (no mutex) set states without it;
+ * these are single int stores and the index tag rejects stale replies.
  * @param[in] port        = port context struct
  * @param[in] idx      = index in buffer array
  * @param[in] bufstat  = status to set
  */
 void ecx_setbufstat(ecx_portt *port, int idx, int bufstat)
 {
+   pthread_mutex_lock(&(port->rx_mutex));
    port->rxbufstat[idx] = bufstat;
    if (port->redstate != ECT_RED_NONE)
       port->redport->rxbufstat[idx] = bufstat;
+   pthread_mutex_unlock(&(port->rx_mutex));
 }
 
 /** Tag a freshly set up frame with the next generation of its buffer index.
@@ -471,6 +515,20 @@ static int ecx_frame_matches(ecx_portt *port, ec_stackT *stack, int idx)
    return 1;
 }
 
+/* Wait for a frame without holding rx_mutex. ppoll uses the high-resolution
+ * timer, unlike the 1 us SO_RCVTIMEO, which the kernel rounds up to a jiffy.
+ * @param[in] sock        = socket of the stack to wait on
+ */
+static void ecx_waitreadable(int sock)
+{
+   struct pollfd pfd;
+   struct timespec ts = { 0, 100000 };       /* 100 us */
+
+   pfd.fd = sock;
+   pfd.events = POLLIN;
+   (void)ppoll(&pfd, 1, &ts, NULL);
+}
+
 /** Non blocking receive frame function. Uses RX buffer and index to combine
  * read frame with transmitted frame. To compensate for received frames that
  * are out-of-order all frames are stored in their respective indexed buffer.
@@ -496,6 +554,7 @@ static int ecx_inframe_flags(ecx_portt *port, int idx, int stacknumber, int flag
    uint16  l;
    int     rval;
    int     idxf;
+   int     got = 0;
    ec_etherheadert *ehp;
    ec_comt *ecp;
    ec_stackT *stack;
@@ -511,6 +570,7 @@ static int ecx_inframe_flags(ecx_portt *port, int idx, int stacknumber, int flag
    }
    rval = EC_NOFRAME;
    rxbuf = &(*stack->rxbuf)[idx];
+   pthread_mutex_lock(&(port->rx_mutex));
    /* check if requested index is already in buffer ? */
    if ((idx < EC_MAXBUF) && ((*stack->rxbufstat)[idx] == EC_BUF_RCVD))
    {
@@ -522,9 +582,9 @@ static int ecx_inframe_flags(ecx_portt *port, int idx, int stacknumber, int flag
    }
    else
    {
-      pthread_mutex_lock(&(port->rx_mutex));
       /* non blocking call to retrieve frame from socket */
-      if (ecx_recvpkt(port, stacknumber, flags))
+      got = ecx_recvpkt(port, stacknumber, flags | MSG_DONTWAIT);
+      if (got)
       {
          rval = EC_OTHERFRAME;
          ehp =(ec_etherheadert*)(stack->tempbuf);
@@ -563,8 +623,12 @@ static int ecx_inframe_flags(ecx_portt *port, int idx, int stacknumber, int flag
             }
          }
       }
-      pthread_mutex_unlock( &(port->rx_mutex) );
-
+   }
+   pthread_mutex_unlock(&(port->rx_mutex));
+   /* nothing read: wait for the socket outside the lock */
+   if (!got && (rval == EC_NOFRAME) && !(flags & MSG_DONTWAIT))
+   {
+      ecx_waitreadable(*stack->sock);
    }
 
    /* WKC if matching frame found */

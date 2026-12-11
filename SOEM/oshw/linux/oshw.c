@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: oshw_find_adapters handles if_nameindex()
+ * and malloc() failures. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -54,9 +57,20 @@ ec_adaptert * oshw_find_adapters(void)
     */
 
    ids = if_nameindex ();
+   if (ids == NULL)
+   {
+      return NULL;
+   }
    for(i = 0; ids[i].if_index != 0; i++)
    {
       adapter = (ec_adaptert *)malloc(sizeof(ec_adaptert));
+      if (adapter == NULL)
+      {
+         /* out of memory: give back what was built so far */
+         oshw_free_adapters(ret_adapter);
+         ret_adapter = NULL;
+         break;
+      }
       /* If we got more than one adapter save link list pointer to previous
        * adapter.
        * Else save as pointer to return.

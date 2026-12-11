@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-10: bound the DNS name length of a received
+ * EoE parameter response by the frame length. Licensed under the same terms as
+ * SOEM (GPL-2.0 with eCos exception). */
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -275,14 +278,21 @@ int ecx_EOEgetIp(ecx_contextt *context, uint16 slave, uint8 port, eoe_param_t * 
                if (flags & EOE_PARAM_DNS_NAME_INCLUDE)
                {
                   uint16_t dns_len;
-                  if ((eoedatasize - data_offset) < EOE_DNS_NAME_LENGTH)
+                  /* the frame can be shorter than data_offset: compare as int, a negative
+                   * difference would wrap in the unsigned dns_len and overflow dns_name */
+                  int avail = (int)eoedatasize - (int)data_offset;
+                  if (avail < 0)
                   {
-                     dns_len = (eoedatasize - data_offset);
+                     dns_len = 0;
+                  }
+                  else if (avail < EOE_DNS_NAME_LENGTH)
+                  {
+                     dns_len = (uint16_t)avail;
                   }
                   else
                   {
                      dns_len = EOE_DNS_NAME_LENGTH;
-                  }     
+                  }
                   /* Assume ZERO terminated string */
                   memcpy(ipparam->dns_name, &aEOEp->data[data_offset], dns_len);
                   ipparam->dns_name_set = 1;

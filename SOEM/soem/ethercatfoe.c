@@ -1,3 +1,10 @@
+/* Modified by Duatic AG, 2026-12-10: acknowledge a Busy answer to an FoE read
+ * and go on (ETG.1020 18.2). Licensed under the same terms as SOEM (GPL-2.0
+ * with eCos exception). */
+/* Modified by Duatic AG, 2026-12-10: count an FoE mailbox write as delivered
+ * when the SyncManager is full after unacknowledged repeats. Licensed under the
+ * same terms as SOEM (GPL-2.0 with eCos exception). */
+
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -147,6 +154,19 @@ static int ecx_FOEsend(ecx_contextt *context, uint16 slave, ec_mbxbuft *mbx)
       wkc = ecx_FPWR(context->port, context->slavelist[slave].configadr, context->slavelist[slave].mbx_wo, mbxl, mbx,
                      EC_TIMEOUTRET3);
    }
+   if (wkc <= 0)
+   {
+      /* The write may have landed with only its reply lost. A repeat is then refused by the full mailbox (WKC 0),
+       * so ask the SyncManager: we waited for it to be empty above, so a full one holds our packet.
+       * ecx_mbxsend in ethercatmain.c does the same check. */
+      uint8 sm0stat = 0;
+      if ((ecx_FPRD(context->port, context->slavelist[slave].configadr, ECT_REG_SM0STAT, sizeof(sm0stat), &sm0stat,
+                    EC_TIMEOUTRET) > 0) &&
+          ((sm0stat & 0x08) != 0))
+      {
+         wkc = 1;
+      }
+   }
    return wkc;
 }
 
@@ -242,6 +262,7 @@ int ecx_FOEread_ex(ecx_contextt *context, uint16 slave, char *filename, uint32 p
    int32 dataread = 0;
    int32 buffersize;
    uint32 packetnumber, prevpacket = 0;
+   int busy = 0;
    int maxsend, maxrecv;
    int fnsize, segmentdata;
    ec_mbxbuft MbxIn, MbxOut;
@@ -307,6 +328,7 @@ int ecx_FOEread_ex(ecx_contextt *context, uint16 slave, char *filename, uint32 p
             break;
          }
          prevpacket = packetnumber;
+         busy = 0;
          memcpy(p, &((uint8 *)&MbxIn)[EC_FOEOVERHEAD], segmentdata);
          dataread += segmentdata;
          p = (uint8 *)p + segmentdata;
@@ -334,6 +356,22 @@ int ecx_FOEread_ex(ecx_contextt *context, uint16 slave, char *filename, uint32 p
       {
          /* FoE error */
          wkc = ecx_FOEerror(aFOEp, result);
+      }
+      else if (aFOEp->OpCode == ECT_FOE_BUSY)
+      {
+         /* ETG.1020 18.2 Fig. 11: every Busy is answered with an Ack of the last packet number (0 before the first
+          * data packet); the drive then goes on */
+         if (++busy > EC_FOE_MAXBUSY)
+         {
+            wkc = 0; /* the caller sees a timeout */
+         }
+         else
+         {
+            osal_usleep(EC_FOE_BUSYPAUSE);
+            ecx_FOEbuild(context, slave, &MbxOut, ECT_FOE_ACK, prevpacket, NULL, 0);
+            wkc = ecx_FOEsend(context, slave, (ec_mbxbuft *)&MbxOut);
+            worktodo = (wkc > 0);
+         }
       }
       else
       {
