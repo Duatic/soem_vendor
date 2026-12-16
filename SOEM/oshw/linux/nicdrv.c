@@ -483,6 +483,7 @@ static int ecx_frame_matches(ecx_portt *port, ec_stackT *stack, int idx)
    int pos = 0;
    const ec_comt *t, *r;
    uint16 dlength;
+   static int circulating_warned = 0;
 
    /* redundant mode receives the secondary dummy frame as a reply */
    if (port->redstate != ECT_RED_NONE)
@@ -504,9 +505,15 @@ static int ecx_frame_matches(ecx_portt *port, ec_stackT *stack, int idx)
       t = (const ec_comt *)&tx[pos];
       r = (const ec_comt *)&rx[pos];
       if ((t->command != r->command) || (t->index != r->index) || (t->ADO != r->ADO) ||
-          (t->dlength != r->dlength) || ((t->ADP != r->ADP) && !ecx_cmd_increments_adp(t->command)))
+          ((etohs(t->dlength) & ~EC_DATAGRAMCIRCULATING) != (etohs(r->dlength) & ~EC_DATAGRAMCIRCULATING)) ||
+          ((t->ADP != r->ADP) && !ecx_cmd_increments_adp(t->command)))
       {
          return 0;
+      }
+      if ((etohs(r->dlength) & EC_DATAGRAMCIRCULATING) && !circulating_warned)
+      {
+         circulating_warned = 1;
+         EC_PRINT("EtherCAT frame returned with the circulating bit set: a device has no link on its IN port, check the bus cabling\n");
       }
       dlength = etohs(t->dlength);
       pos += EC_HEADERSIZE - EC_ELENGTHSIZE + (dlength & 0x07ff) + EC_WKCSIZE;

@@ -133,6 +133,8 @@ PACKED_END
 #define EC_WKCSIZE          sizeof(uint16)
 /** definition of datagram follows bit in ec_comt.dlength */
 #define EC_DATAGRAMFOLLOWS  (1 << 15)
+/** definition of circulating frame bit in ec_comt.dlength */
+#define EC_DATAGRAMCIRCULATING (1 << 14)
 
 /** Possible error codes returned. */
 typedef enum
