@@ -30,3 +30,6 @@
 *.exe
 *.out
 *.app
+
+# The vendored SOEM copy tracks its Windows library files
+!/SOEM/oshw/win32/wpcap/Lib/**

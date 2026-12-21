@@ -1,2 +1,4 @@
 [codespell]
+# the vendored SOEM copy is not ours to correct
+skip = SOEM
 ignore-words-list = soem
