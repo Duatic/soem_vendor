@@ -1,3 +1,8 @@
+/* Modified by Duatic AG, 2026-12-10: do not toggle the repeat request after a
+ * consumed mailbox; check the mailbox counter after a repeat (new ec_slavet
+ * member mbx_rcnt). Licensed under the same terms as SOEM (GPL-2.0 with eCos
+ * exception). */
+
 /*
  * Licensed under the GNU General Public License version 2 with exceptions. See
  * LICENSE file in the project root for full license information
@@ -233,6 +238,8 @@ typedef struct ec_slave
    int              (*PO2SOconfigx)(ecx_contextt * context, uint16 slave);
    /** readable name */
    char             name[EC_MAXNAME + 1];
+   /** counter of the last mailbox read from the slave */
+   uint8            mbx_rcnt;
 } ec_slavet;
 
 /** for list of ethercat slave groups */
