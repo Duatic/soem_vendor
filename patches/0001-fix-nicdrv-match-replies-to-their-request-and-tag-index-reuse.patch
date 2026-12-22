@@ -1,7 +1,6 @@
-From 1cf03dd05eb204262560fee6d64d4ae84ee5dce7 Mon Sep 17 00:00:00 2001
-From: =?UTF-8?q?Marc=20Bl=C3=B6chlinger?=
- <91188043+mbloechli@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 21:13:08 +0000
+From 693dbd420b567e6d2a7771f7348cfe32de63574a Mon Sep 17 00:00:00 2001
+From: Lennart Nachtigall <lnachtigall@duatic.com>
+Date: Fri, 11 Dec 2026 15:51:08 +0000
 Subject: [PATCH] fix(nicdrv): match replies to their request and tag index
  reuse
 
@@ -13,19 +12,21 @@ read from stale buffer bytes.
 
 Send a generation in the index bits above the buffer index, advanced each
 time a buffer is set up anew, and store a frame only if it is not shorter
-than its request and its EtherCAT header and every datagram's command,
-index, address and length equal the request's.
+than its request and the datagram's command, index (with generation),
+address and length with its follows flag equal the request's. The position
+field, the circulating bit and the reserved bits are not compared: slaves
+may change them, and a reply that differs only there is still the answer.
 
 The generation repeats after 15 uses of a buffer, so a backlog of late
 replies could still line up with new requests after a long stall. Before
 an index is handed out, read the frames already queued without waiting:
 frames an outstanding request waits for are stored, the rest dropped.
 ---
- oshw/linux/nicdrv.c | 206 ++++++++++++++++++++++++++++++++++++++------
- 1 file changed, 179 insertions(+), 27 deletions(-)
+ oshw/linux/nicdrv.c | 208 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 181 insertions(+), 27 deletions(-)
 
 diff --git a/oshw/linux/nicdrv.c b/oshw/linux/nicdrv.c
-index 6b72a02..433e744 100644
+index 6b72a02..93d8bea 100644
 --- a/oshw/linux/nicdrv.c
 +++ b/oshw/linux/nicdrv.c
 @@ -1,3 +1,6 @@
@@ -127,7 +128,7 @@ index 6b72a02..433e744 100644
  {
     int lp, bytesrx;
     ec_stackT *stack;
-@@ -348,12 +393,84 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
+@@ -348,12 +393,86 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
        stack = &(port->redport->stack);
     }
     lp = sizeof(port->tempinbuf);
@@ -185,7 +186,7 @@ index 6b72a02..433e744 100644
 +      return 1;
 +   }
 +   if ((port->tempinbufs < (*stack->txbuflength)[idx]) ||
-+       (((const ec_comt *)tx)->elength != ((const ec_comt *)rx)->elength))
++       ((((const ec_comt *)tx)->elength ^ ((const ec_comt *)rx)->elength) & htoes(0x07ff)))
 +   {
 +      return 0;
 +   }
@@ -198,8 +199,10 @@ index 6b72a02..433e744 100644
 +      /* the first header includes elength, later ones are overlaid like in ecx_adddatagram() */
 +      t = (const ec_comt *)&tx[pos];
 +      r = (const ec_comt *)&rx[pos];
++      /* Compare only what identifies the request: command, index (with its generation), address and the length with
++       * the follows flag. ADP, the circulating bit and the reserved bits are left to the slaves. */
 +      if ((t->command != r->command) || (t->index != r->index) || (t->ADO != r->ADO) ||
-+          (t->dlength != r->dlength) || ((t->ADP != r->ADP) && !ecx_cmd_increments_adp(t->command)))
++          ((t->dlength ^ r->dlength) & htoes(0x07ff | EC_DATAGRAMFOLLOWS)))
 +      {
 +         return 0;
 +      }
@@ -213,7 +216,7 @@ index 6b72a02..433e744 100644
  /** Non blocking receive frame function. Uses RX buffer and index to combine
   * read frame with transmitted frame. To compensate for received frames that
   * are out-of-order all frames are stored in their respective indexed buffer.
-@@ -364,13 +481,17 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
+@@ -364,13 +483,17 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
   * than requested index, store in buffer and exit. 3 frame read with matching
   * index, store in buffer, set completed flag in buffer status and exit.
   *
@@ -233,7 +236,7 @@ index 6b72a02..433e744 100644
  {
     uint16  l;
     int     rval;
-@@ -403,7 +524,7 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+@@ -403,7 +526,7 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
     {
        pthread_mutex_lock(&(port->rx_mutex));
        /* non blocking call to retrieve frame from socket */
@@ -242,7 +245,7 @@ index 6b72a02..433e744 100644
        {
           rval = EC_OTHERFRAME;
           ehp =(ec_etherheadert*)(stack->tempbuf);
-@@ -412,23 +533,25 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+@@ -412,23 +535,25 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
           {
              ecp =(ec_comt*)(&(*stack->tempbuf)[ETH_HEADERSIZE]);
              l = etohs(ecp->elength) & 0x0fff;
@@ -284,7 +287,7 @@ index 6b72a02..433e744 100644
                 {
                    rxbuf = &(*stack->rxbuf)[idxf];
                    /* put it in the buffer array (strip ethernet header) */
-@@ -437,10 +560,6 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+@@ -437,10 +562,6 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
                    (*stack->rxbufstat)[idxf] = EC_BUF_RCVD;
                    (*stack->rxsa)[idxf] = ntohs(ehp->sa1);
                 }
@@ -295,7 +298,7 @@ index 6b72a02..433e744 100644
              }
           }
        }
-@@ -452,6 +571,39 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
+@@ -452,6 +573,39 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
     return rval;
  }
  
@@ -336,5 +339,5 @@ index 6b72a02..433e744 100644
   * it skips the secondary stack and redundancy functions. In redundant mode it waits
   * for both (primary and secondary) frames to come in. The result goes in an decision
 -- 
-2.53.0
+2.43.0
 
