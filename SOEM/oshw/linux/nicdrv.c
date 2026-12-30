@@ -3,6 +3,8 @@
 /* Modified by Duatic AG, 2026-12-10: never sleep holding rx_mutex; change
  * buffer state under it. Licensed under the same terms as SOEM (GPL-2.0 with
  * eCos exception). */
+/* Modified by Duatic AG, 2026-12-30: look at the socket once more after a
+ * timeout. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: ecx_setupnic checks the interface name
  * length and the socket, ioctl and setsockopt results and closes the socket on
  * failure. Licensed under the same terms as SOEM (GPL-2.0 with eCos exception). */
@@ -686,24 +688,31 @@ static int ecx_waitinframe_red(ecx_portt *port, int idx, osal_timert *timer)
    int wkc  = EC_NOFRAME;
    int wkc2 = EC_NOFRAME;
    int primrx, secrx;
+   int flags;
+   boolean expired;
 
    /* if not in redundant mode then always assume secondary is OK */
    if (port->redstate == ECT_RED_NONE)
       wkc2 = 0;
    do
    {
+      /* Check the timer before the socket: this thread may not have run while the frame arrived, so a frame is only
+       * missing if it is not there after the timeout. Do not wait for it any more then. */
+      expired = osal_timer_is_expired(timer);
+      flags = expired ? MSG_DONTWAIT : 0;
       /* only read frame if not already in */
       if (wkc <= EC_NOFRAME)
-         wkc  = ecx_inframe(port, idx, 0);
+         wkc  = ecx_inframe_flags(port, idx, 0, flags);
       /* only try secondary if in redundant mode */
       if (port->redstate != ECT_RED_NONE)
       {
          /* only read frame if not already in */
          if (wkc2 <= EC_NOFRAME)
-            wkc2 = ecx_inframe(port, idx, 1);
+            wkc2 = ecx_inframe_flags(port, idx, 1, flags);
       }
-   /* wait for both frames to arrive or timeout */
-   } while (((wkc <= EC_NOFRAME) || (wkc2 <= EC_NOFRAME)) && !osal_timer_is_expired(timer));
+   /* wait for both frames to arrive or timeout, other frames may be queued before them */
+   } while (((wkc <= EC_NOFRAME) || (wkc2 <= EC_NOFRAME)) &&
+            (!expired || (wkc == EC_OTHERFRAME) || (wkc2 == EC_OTHERFRAME)));
    /* only do redundant functions when in redundant mode */
    if (port->redstate != ECT_RED_NONE)
    {
@@ -741,8 +750,9 @@ static int ecx_waitinframe_red(ecx_portt *port, int idx, osal_timert *timer)
          do
          {
             /* retrieve frame */
-            wkc2 = ecx_inframe(port, idx, 1);
-         } while ((wkc2 <= EC_NOFRAME) && !osal_timer_is_expired(&timer2));
+            expired = osal_timer_is_expired(&timer2);
+            wkc2 = ecx_inframe_flags(port, idx, 1, expired ? MSG_DONTWAIT : 0);
+         } while ((wkc2 <= EC_NOFRAME) && (!expired || (wkc2 == EC_OTHERFRAME)));
          if (wkc2 > EC_NOFRAME)
          {
             /* copy secondary result to primary rx buffer */

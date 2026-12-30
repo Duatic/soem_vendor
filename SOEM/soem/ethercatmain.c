@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-30: store the working counter of the
+ * inputs. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: lock the error list (push, pop, is-error)
  * with a static mutex. Licensed under the same terms as SOEM (GPL-2.0 with
  * eCos exception). */
@@ -2058,6 +2061,7 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
    int wkc = 0, wkc2;
    uint16 le_wkc = 0;
    int valid_wkc = 0;
+   int inputs_wkc = 0;
    int64 le_DCtime;
    boolean first = FALSE;
 
@@ -2086,6 +2090,7 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
                memcpy(context->idxstack->data[pos], &(context->port->rxbuf[idx][EC_HEADERSIZE]), context->DCl);
                memcpy(&le_wkc, &(context->port->rxbuf[idx][EC_HEADERSIZE + context->DCl]), EC_WKCSIZE);
                wkc = etohs(le_wkc);
+               inputs_wkc = wkc;
                memcpy(&le_DCtime, &(context->port->rxbuf[idx][context->DCtO]), sizeof(le_DCtime));
                *(context->DCtime) = etohll(le_DCtime);
                first = FALSE;
@@ -2095,6 +2100,7 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
                /* copy input data back to process data buffer */
                memcpy(context->idxstack->data[pos], &(context->port->rxbuf[idx][EC_HEADERSIZE]), context->idxstack->length[pos]);
                wkc += wkc2;
+               inputs_wkc += wkc2;
             }
             valid_wkc = 1;
          }
@@ -2127,6 +2133,7 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
    }
 
    ecx_clearindex(context);
+   context->grouplist[group].inputsWKCreceived = inputs_wkc;
 
    /* if no frames has arrived */
    if (valid_wkc == 0)

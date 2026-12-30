@@ -1,3 +1,6 @@
+/* Modified by Duatic AG, 2026-12-30: working counter of the inputs in
+ * ec_groupt. Licensed under the same terms as SOEM (GPL-2.0 with
+ * eCos exception). */
 /* Modified by Duatic AG, 2026-12-10: do not toggle the repeat request after a
  * consumed mailbox; check the mailbox counter after a repeat (new ec_slavet
  * member mbx_rcnt). Licensed under the same terms as SOEM (GPL-2.0 with eCos
@@ -277,6 +280,9 @@ typedef struct ec_group
    boolean          docheckstate;
    /** IO segmentation list. Datagrams must not break SM in two. */
    uint32           IOsegment[EC_MAXIOSEGMENTS];
+   /** Workcounter of the inputs in the last receive, to compare with inputsWKC.
+    * Only valid with blockLRW, an LRW counts inputs and outputs together */
+   int              inputsWKCreceived;
 } ec_groupt;
 
 /** SII FMMU structure */
